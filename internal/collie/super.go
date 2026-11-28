@@ -103,9 +103,6 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, err
 	}
 	sp.wb = newWorkbench(db, dir, sp.routerDir())
-	if err := sp.wb.writeIndex(); err != nil {
-		log.Printf("workbench: %v", err)
-	}
 	if sp.push, err = newWebPush(db); err != nil {
 		return nil, fmt.Errorf("web push: %w", err)
 	}
