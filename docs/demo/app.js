@@ -3511,6 +3511,9 @@
   let larkThreadOpen = null;
   // 收件箱: the open conversation, its messages, search, composer and unread anchor; 接入: a sign-in.
   let inboxCur = "", inboxDetail = null, extLogin = null;
+  const inboxDetails = new Map();
+  const INBOX_DETAIL_CACHE_SIZE = 20;
+  const INBOX_DETAIL_TTL_MS = 5 * 60_000;
   let inboxQuery = "", inboxHelpOpen = false, inboxCfgOpen = false;
   let inboxSearchTimer, inboxSearchRequest, inboxSearchMatches = new Set();
   let inboxMode = "reply", inboxDraft = null, inboxInput = "", inboxSentBanner = "";
@@ -3538,6 +3541,7 @@
     draw: () => drawAuto(autoData.inbox),
     action: (body) => api("/api/inbox/lark-action", { body }),
     reload: async () => {
+      inboxDetails.delete(inboxCur);
       inboxLoading = null;
       await loadConv();
       if (view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox);
@@ -3648,10 +3652,12 @@
     const hadUnread = prevConv?.unread > 0 ? prevConv.unread : 0;
     const switching = id !== inboxCur;
     inboxCur = id;
-    inboxDetail = null;
     inboxCfgOpen = false;
     inboxSentBanner = "";
     if (switching) {
+      const cached = inboxDetails.get(id);
+      inboxDetail = cached && cached.until > Date.now() && prevConv &&
+        !!cached.detail.conv.on === !!prevConv.on && !!cached.detail.conv.owner === !!prevConv.owner ? cached.detail : null;
       inboxDraftSeq++;
       inboxInput = "";
       inboxDraft = null;
@@ -3659,24 +3665,24 @@
       inboxLark.reset(id);
       inboxTopicDrafts.clear();
       inboxTopicContext = "";
-      inboxNeedTop = false;
-      inboxNeedBottom = true;
+      inboxNeedTop = !!inboxDetail?.lark?.topic_mode;
+      inboxNeedBottom = !inboxNeedTop;
       if (inboxMode === "ai" && prevConv && (prevConv.owner || prevConv.ext === "wechat" || prevConv.send_as === "bot")) {
         inboxMode = "reply";
       }
     }
     if (pushStep && narrow() && history.state?.inboxConv !== id) layerStep({ inboxConv: id });
-    syncInboxChrome();
     drawAuto(autoData.inbox);
     loadConv().then(() => {
-      if (inboxCur === id && inboxDetail?.msgs?.length && inboxUnread?.conv === id && !inboxUnread.anchorId) {
+      if (inboxCur !== id || view !== "auto" || autoTab !== "inbox") return;
+      if (inboxDetail?.msgs?.length && inboxUnread?.conv === id && !inboxUnread.anchorId) {
         const ms = inboxDetail.lark?.topic_mode ? inboxDetail.msgs.filter(collieInboxLark.isRoot) : inboxDetail.msgs;
         const idx = Math.max(0, ms.length - inboxUnread.count);
         inboxUnread.anchorId = ms[idx]?.id || "";
         inboxUnread.count = ms.length - idx;
       }
-      if (inboxCur === id && narrow() && history.state?.inboxTopic) inboxLark.syncTopic(history.state.inboxTopic);
-      drawAuto(autoData.inbox);
+      if (narrow() && history.state?.inboxTopic) inboxLark.syncTopic(history.state.inboxTopic);
+      drawAuto(autoData.inbox, null, true);
     });
     api("/api/inbox/conv", { body: { id, seen: true } }).catch(() => {});
   }
@@ -3947,9 +3953,9 @@
       const uploadingInbox = !!(inboxCur && selectInboxFiles().files.some((f) => !f.path && !f.err));
       const lockDock = typingDock || interactingCard || attachInInbox || uploadingInbox || inboxLark.interacting();
       const dOpts = inboxDetailOpts();
-      const sig = JSON.stringify([r, inboxCur, inboxChannel, inboxSubs, inboxQuery, inboxHelpOpen]);
+      const sig = JSON.stringify([r, inboxChannel, inboxSubs, inboxQuery, inboxHelpOpen]);
       const dsig = JSON.stringify([inboxCur, inboxDetail, r?.trigger, dOpts]);
-      const msgs = body.querySelector(".conv-msgs");
+      const msgs = inboxCur === body._conv ? body.querySelector(".conv-msgs") : null;
       const atBottom = msgs && (msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight <= 48);
       const prevTop = msgs ? msgs.scrollTop : 0;
       if (sig !== body._sig && !typingSearch && !lockDock) {
@@ -3967,9 +3973,18 @@
           if (row.scrollWidth > row.clientWidth) row.scrollLeft = Math.max(0, on.offsetLeft - row.offsetLeft - 8);
         }
       } else if (dsig !== body._dsig && $("#inbox-detail") && !lockDock) {
+        // Selecting a row only changes the selection and detail. Keep the list
+        // nodes so opening a conversation does not reparse every other row.
+        body.querySelector(".inbox-split")?.classList.toggle("has-cur", !!inboxCur);
+        const previous = body.querySelector(".inbox-row.sel");
+        if (previous?.dataset.conv !== inboxCur) {
+          previous?.classList.remove("sel");
+          body.querySelector(`#inbox-rows [data-conv="${CSS.escape(inboxCur)}"]`)?.classList.add("sel");
+        }
         body._dsig = dsig;
         $("#inbox-detail").innerHTML = collieExt.detailHTML(inboxCur, inboxDetail, r?.trigger, dOpts);
       } else { if (restore) restoreSimpleScroll(body, restore); return; }
+      body._conv = inboxCur;
       const m2 = body.querySelector(".conv-msgs");
       if (m2) {
         if (inboxNeedTop) {
@@ -4646,15 +4661,23 @@
     inboxLoading = request;
     request.promise = api("/api/inbox/conv?id=" + encodeURIComponent(id)).then(async (d) => {
       if (id !== inboxCur || inboxLoading !== request) return;
-      if (!inboxDetail && d.lark?.topic_mode) {
-        inboxNeedTop = true;
-        inboxNeedBottom = false;
+      if (d.conv?.id !== id) throw new Error("读取会话失败");
+      if (!!inboxDetail?.lark?.topic_mode !== !!d.lark?.topic_mode) {
+        inboxNeedTop = !!d.lark?.topic_mode;
+        inboxNeedBottom = !inboxNeedTop;
+      }
+      inboxDetails.delete(id);
+      if (!d.history_unavailable) {
+        inboxDetails.set(id, { detail: d, until: Date.now() + INBOX_DETAIL_TTL_MS });
+        if (inboxDetails.size > INBOX_DETAIL_CACHE_SIZE) inboxDetails.delete(inboxDetails.keys().next().value);
       }
       inboxDetail = d;
       await inboxLark.refreshTopic();
     }).catch((err) => {
       if (id === inboxCur && inboxLoading === request) {
+        inboxDetails.delete(id);
         inboxCur = ""; inboxDetail = null; inboxLark.reset(); toast(err.message, "attn");
+        if (view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox);
       }
     }).finally(() => {
       if (inboxLoading === request) inboxLoading = null;
@@ -4662,8 +4685,10 @@
     return request.promise;
   }
   async function setConv(body) {
+    const id = inboxCur;
     try {
-      await api("/api/inbox/conv", { body: { id: inboxCur, ...body } });
+      await api("/api/inbox/conv", { body: { id, ...body } });
+      inboxDetails.delete(id);
       inboxLoading = null;
       await Promise.all([loadConv(), fetchAuto("inbox")]);
       if (view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox);
@@ -4672,6 +4697,7 @@
   async function extConfigure(id, body, done) {
     try {
       await api("/api/ext/" + encodeURIComponent(id), { body });
+      clearInboxDetails(id);
       if (done) toast(done);
       await Promise.all([fetchAuto("ext"), fetchAuto("inbox").catch(() => {})]);
       if (inboxDetail?.conv?.ext === id) { inboxLoading = null; loadConv().catch(() => {}); }
@@ -4681,6 +4707,7 @@
     } catch (err) { toast(err.message, "attn"); return false; }
   }
   async function refreshExtAvatar(id) {
+    clearInboxDetails(id);
     await Promise.all([fetchAuto("ext"), fetchAuto("inbox").catch(() => {})]);
     if (inboxDetail?.conv?.ext === id) { inboxLoading = null; await loadConv().catch(() => {}); }
     if (view !== "auto" || autoTab !== "hooks") return;
@@ -4692,6 +4719,11 @@
       return;
     }
     drawAuto(autoData.settings);
+  }
+  function clearInboxDetails(ext) {
+    for (const [id, cached] of inboxDetails) {
+      if (cached.detail.conv.ext === ext) inboxDetails.delete(id);
+    }
   }
   // The 接入 page open: "" the list, ext/<id>, reply, markets or webhooks.
   const hooksSub = () => (current && current.startsWith("hooks/") ? current.slice(6) : "");
@@ -4751,6 +4783,7 @@
       }
       const upFiles = sendFiles.map((f) => ({ path: f.path, name: f.name, mime: f.file?.type || "" }));
       const res = await api("/api/inbox/reply", { body: { id, text, ai_footer: withFooter, files: upFiles, ...larkReply } });
+      inboxDetails.delete(id);
       fileDraft.files = fileDraft.files.filter((f) => {
         if (!files.includes(f)) return true;
         fileBox.release(f);
@@ -4803,6 +4836,7 @@
       if (value) body.value = value;
       if (params && Object.keys(params).length) body.params = params;
       const res = await api("/api/inbox/action", { body });
+      inboxDetails.delete(convId);
       if (res.toast) toast(res.toast);
       if (convId !== inboxCur) return;
       inboxLoading = null;
@@ -5068,7 +5102,11 @@
     } else if (b.hasAttribute("data-ext-uninstall")) {
       const purge = await ask({ title: "卸载这个扩展？", text: "会停掉它、删掉它的设置和 hub 上的安装包。要连它在那台电脑上的数据和登录态一起删，在下面输入「删除数据」。", value: "", ok: "卸载", warn: true });
       if (purge === false || purge == null) return;
-      try { await api(`/api/ext/${encodeURIComponent(id)}/uninstall`, { body: { purge: purge === "删除数据" } }); toast("已卸载"); }
+      try {
+        await api(`/api/ext/${encodeURIComponent(id)}/uninstall`, { body: { purge: purge === "删除数据" } });
+        clearInboxDetails(id);
+        toast("已卸载");
+      }
       catch (err) { toast(err.message, "attn"); }
       await Promise.all([fetchAuto("markets"), fetchAuto("ext")]).catch(() => {});
       fetchHeaderStatus({ fresh: true });
@@ -5084,7 +5122,10 @@
     } else if (b.hasAttribute("data-ext-logout")) {
       if (!(await ask({ title: "退出登录？", text: "之后要重新扫码。", ok: "退出登录", warn: true }))) return;
       busy(b);
-      api(`/api/ext/${encodeURIComponent(id)}/logout`, { body: {} }).then(() => toast("已退出登录")).catch((err) => toast(err.message, "attn")).then(loadAuto);
+      api(`/api/ext/${encodeURIComponent(id)}/logout`, { body: {} }).then(() => {
+        clearInboxDetails(id);
+        toast("已退出登录");
+      }).catch((err) => toast(err.message, "attn")).then(loadAuto);
     } else if (b.hasAttribute("data-ext-avatar-pick")) {
       card.querySelector("[data-ext-avatar-input]")?.click();
     } else if (b.hasAttribute("data-ext-avatar-clear")) {
@@ -10856,6 +10897,9 @@
   }
   async function dropSnap(all) {
     store.del(SNAP_KEY);
+    inboxDetails.clear();
+    inboxLoading = null;
+    inboxDetail = null;
     if (!("caches" in window)) return;
     try {
       for (const k of await caches.keys()) if (all ? k.startsWith("collie-") : k === IMG_CACHE) await caches.delete(k);
