@@ -3655,9 +3655,13 @@
     inboxCfgOpen = false;
     inboxSentBanner = "";
     if (switching) {
-      const cached = inboxDetails.get(id);
-      inboxDetail = cached && cached.until > Date.now() && prevConv &&
-        !!cached.detail.conv.on === !!prevConv.on && !!cached.detail.conv.owner === !!prevConv.owner ? cached.detail : null;
+      const cached = inboxDetails.get(id), previous = cached?.detail.conv;
+      // Both endpoints expose the same conversation fields. Use the entire
+      // list row so optional fields that disappeared cannot survive a reopen.
+      inboxDetail = previous && cached.until > Date.now() && prevConv && !hadUnread &&
+        previous.last_at === prevConv.last_at && previous.preview === prevConv.preview &&
+        !!previous.on === !!prevConv.on && !!previous.owner === !!prevConv.owner
+        ? { ...cached.detail, conv: prevConv } : null;
       inboxDraftSeq++;
       inboxInput = "";
       inboxDraft = null;
@@ -3686,6 +3690,15 @@
     });
     api("/api/inbox/conv", { body: { id, seen: true } }).catch(() => {});
   }
+  function refreshInboxAfterBlur(e) {
+    const dock = e.target.closest(".conv-dock");
+    if (!dock || dock.contains(e.relatedTarget)) return;
+    const id = inboxCur;
+    requestAnimationFrame(() => {
+      if (id && id === inboxCur && view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox, null, true);
+    });
+  }
+  $("#auto-body").addEventListener("focusout", refreshInboxAfterBlur);
   function closeInboxConv(fromHistory = false) {
     if (!inboxCur) return;
     if (!fromHistory && narrow() && history.state?.inboxConv === inboxCur && navCur > 0) {
@@ -4656,6 +4669,7 @@
   let inboxLoading = null;
   function loadConv() {
     const id = inboxCur;
+    if (!id) return Promise.resolve();
     if (inboxLoading?.id === id) return inboxLoading.promise;
     const request = { id };
     inboxLoading = request;
@@ -4689,9 +4703,9 @@
     try {
       await api("/api/inbox/conv", { body: { id, ...body } });
       inboxDetails.delete(id);
-      inboxLoading = null;
-      await Promise.all([loadConv(), fetchAuto("inbox")]);
-      if (view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox);
+      if (id === inboxCur) inboxLoading = null;
+      await Promise.all([id === inboxCur && loadConv(), fetchAuto("inbox")]);
+      if (view === "auto" && autoTab === "inbox") drawAuto(autoData.inbox, null, id !== inboxCur);
     } catch (err) { toast(err.message, "attn"); }
   }
   async function extConfigure(id, body, done) {
@@ -4724,6 +4738,11 @@
     for (const [id, cached] of inboxDetails) {
       if (cached.detail.conv.ext === ext) inboxDetails.delete(id);
     }
+  }
+  function forgetInboxExtension(ext) {
+    clearInboxDetails(ext);
+    if (inboxLoading?.id.startsWith(ext + ":")) inboxLoading = null;
+    if (inboxCur.startsWith(ext + ":")) closeInboxConv(true);
   }
   // The 接入 page open: "" the list, ext/<id>, reply, markets or webhooks.
   const hooksSub = () => (current && current.startsWith("hooks/") ? current.slice(6) : "");
@@ -5104,7 +5123,7 @@
       if (purge === false || purge == null) return;
       try {
         await api(`/api/ext/${encodeURIComponent(id)}/uninstall`, { body: { purge: purge === "删除数据" } });
-        clearInboxDetails(id);
+        forgetInboxExtension(id);
         toast("已卸载");
       }
       catch (err) { toast(err.message, "attn"); }
@@ -5123,7 +5142,7 @@
       if (!(await ask({ title: "退出登录？", text: "之后要重新扫码。", ok: "退出登录", warn: true }))) return;
       busy(b);
       api(`/api/ext/${encodeURIComponent(id)}/logout`, { body: {} }).then(() => {
-        clearInboxDetails(id);
+        forgetInboxExtension(id);
         toast("已退出登录");
       }).catch((err) => toast(err.message, "attn")).then(loadAuto);
     } else if (b.hasAttribute("data-ext-avatar-pick")) {
