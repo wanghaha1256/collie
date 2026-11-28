@@ -36,9 +36,9 @@ type Server struct {
 	dialogs  dialogSubmissions
 	headless headlessManager // exited CLI sessions running a native headless turn
 
-	aliases aliasBook    // hub only: launcher aliases each computer has
-	sysmon  *sysMonitor  // this computer's load and tokens; nil in tests
-	wakes   paneWake     // streams to nudge when input reaches a pane
+	aliases aliasBook   // hub only: launcher aliases each computer has
+	sysmon  *sysMonitor // this computer's load and tokens; nil in tests
+	wakes   paneWake    // streams to nudge when input reaches a pane
 	screens screenMetaCache
 	resizer paneResizer  // temporary PTY resizes for narrow screen-mode viewers
 	direct  directTokens // node only: tokens for a browser on this computer
@@ -199,6 +199,9 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		Name: cookieName, Value: "", Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0), Secure: r.TLS != nil,
 	})
+	if _, err := r.Cookie(wbActionCookie); err == nil {
+		setWBActionCookie(w, r, "", -1)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

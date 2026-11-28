@@ -30,7 +30,7 @@ var shellFiles = []string{
 	"/app.css", "/media.css", "/inbox-message.css", "/workbench.css", "/icons.css", "/skins.css",
 	"/vendor/xterm.js", "/vendor/katex/katex.min.js",
 	"/imgedit.js", "/icons.js", "/threads.js", "/tasks.js", "/machines.js", "/ext.js",
-	"/header_status.js", "/wheel.js", "/screencache.js", "/workbench.js", "/markdown.js",
+	"/header_status.js", "/wheel.js", "/screencache.js", "/workbench.js", "/workbench-views.js", "/markdown.js",
 	"/inbox-message.js", "/inbox-lark.js", "/inbox-list.js", "/highlight.js", "/app.js",
 }
 
