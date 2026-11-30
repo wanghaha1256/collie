@@ -84,7 +84,7 @@
     function showResult(continued) {
       title.textContent = continued ? "已选择继续原任务" : "已选择另开一项";
       intro.textContent = continued
-        ? "模拟结果。可以打开原会话，查看已有进展和上下文。"
+        ? "模拟结果。补充要求仍保留在 Collie 输入框，可以打开原会话查看已有进展。"
         : "模拟结果。保留原任务进度，新任务会单独跟进。";
       reasonField.hidden = true;
       continueButton.hidden = separateButton.hidden = confirmButton.hidden = true;

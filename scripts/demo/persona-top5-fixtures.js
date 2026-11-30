@@ -11,7 +11,9 @@
     });
     preview.earlier = earlier;
   };
-  preview.addTaskDetails = (followup, now) => {
+  preview.addTaskDetails = (followup, files, memFile, now) => {
+    const reportPath = "notes/e2e-linux-v3.md";
+    files.push(memFile(reportPath, "# Linux 回归记录 · 第 3 版\n\n模拟证据。44 条检查已跑完，41 条通过。\n\n- 3 条截图差异待复核。\n- Android 弱网重试还未验证。", 25));
     const test = followup["tasks/e2e-linux.md"];
     test.version = 3;
     test.persona_acceptance = {
@@ -20,7 +22,7 @@
         version: "第 3 版",
         result: "44 条检查已跑完，41 条通过。",
         unverified: ["3 条截图差异待复核", "Android 弱网重试"],
-        evidence: [{ label: "打开本轮回归记录", task_path: "tasks/e2e-linux.md" }],
+        evidence: [{ label: "打开本轮回归记录", note_path: reportPath }],
       },
       previous: { version: "第 2 版", result: "旧提交的 38 条检查通过。当前版本需重新验收。" },
     };

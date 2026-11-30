@@ -398,7 +398,7 @@
     "tasks/v1.4-release.md": { status: "waiting", detail: "确认是否直接开 PR", next_at: later(60 * 18), version: 1 },
     "tasks/e2e-linux.md": { status: "review", detail: "核对 3 条截图差异", next_at: later(30), version: 1 },
   };
-  window.__colliePersonaPreview?.addTaskDetails(taskFollowup, now);
+  window.__colliePersonaPreview?.addTaskDetails(taskFollowup, memory.files, memFile, now);
   const settings = {
     bin: "collie", hook_key: "demo-key", router_dir: "~/.collie/router",
     policies: [{ source: "chat", action: "respond" }, { source: "github", action: "candidate" }, { source: "timer", action: "respond" }],
@@ -1351,9 +1351,12 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const other = new URL(location.href);
         other.searchParams.set("variant", preview.enabled ? "baseline" : "draft");
         b.href = other.href;
+        b.className = "persona-preview-badge";
         b.textContent = preview.enabled ? "模拟数据 · 查看现有界面" : "模拟数据 · 查看草稿";
+        document.querySelector(".main").append(b);
+      } else {
+        document.body.append(b);
       }
-      document.body.append(b);
     });
   }
 })();

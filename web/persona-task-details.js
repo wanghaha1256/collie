@@ -2,9 +2,10 @@
   "use strict";
 
   const taskPath = /^tasks\/(?:done\/)?[\w-]+\.md$/;
+  const notePath = /^notes\/[\w-]+\.md$/;
   const decisionID = /^[a-z][a-z0-9:-]*$/i;
   const prerequisiteTypes = { task: "任务验收", pr: "PR 合并", person: "人工确认" };
-  const prerequisiteStates = { waiting: ["attn", "等待中"], ready: ["ok", "已满足"], cancelled: ["off", "已取消"] };
+  const prerequisiteStates = { waiting: ["attn", "未满足"], ready: ["ok", "已满足"], cancelled: ["off", "已取消"] };
 
   function pill(tone, label) {
     return `<span class="pill ${tone} persona-task-pill">${label}</span>`;
@@ -20,8 +21,8 @@
     }
   }
 
-  function taskButton(path, label, esc) {
-    if (!path || !taskPath.test(path)) return "";
+  function memoryButton(path, label, esc, validPath = taskPath) {
+    if (!path || !validPath.test(path)) return "";
     return `<button type="button" class="chip tp-chip" data-persona-task-link="${esc(path)}">${esc(label)}</button>`;
   }
 
@@ -30,7 +31,8 @@
     if (proof.decision_id && decisionID.test(proof.decision_id)) {
       return `<a class="chip tp-chip" href="#/d/${encodeURIComponent(proof.decision_id)}">${esc(proof.label)}</a>`;
     }
-    if (proof.task_path) return taskButton(proof.task_path, proof.label, esc);
+    if (proof.note_path) return memoryButton(proof.note_path, proof.label, esc, notePath);
+    if (proof.task_path) return memoryButton(proof.task_path, proof.label, esc);
     const url = httpsURL(proof.url);
     return url ? `<a class="chip tp-chip" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(proof.label)}</a>` : "";
   }
@@ -54,7 +56,7 @@
         <div><dt>结果</dt><dd>${esc(report?.result || "当前版本还没有验收结果")}</dd></div>
         ${pending.length ? `<div><dt>未验证</dt><dd>${pending.map((item) => esc(item)).join("、")}</dd></div>` : ""}
       </dl>
-      ${evidence ? `<div class="tp-actions persona-task-links" aria-label="本版证据">${evidence}</div>` : ""}
+      ${evidence ? `<div class="tp-actions" aria-label="本版证据">${evidence}</div>` : ""}
       ${previous ? `<details class="persona-task-previous">
         <summary><span>上版回报 · ${esc(String(previous.version))}</span>${icon?.("chevron-down") || ""}</summary>
         <p>${esc(previous.result || "旧版结果")}</p>
@@ -67,7 +69,7 @@
     const when = prerequisite.next_at?.slice(5, 16).replace("T", " ");
     const type = prerequisiteTypes[prerequisite.type] || "前置条件";
     const status = prerequisiteStates[prerequisite.status] || prerequisiteStates.waiting;
-    const link = taskButton(prerequisite.target_task, "查看前置任务", esc)
+    const link = memoryButton(prerequisite.target_task, "查看前置任务", esc)
       || evidenceLink({ url: prerequisite.url, label: prerequisite.type === "pr" ? "查看 PR" : "查看依据" }, esc);
     return `<section class="persona-task-section" data-persona-task-details="prerequisite" aria-label="前置条件">
       <div class="persona-task-head">
@@ -78,7 +80,7 @@
         ${prerequisite.reason ? `<div><dt>原因</dt><dd>${esc(prerequisite.reason)}</dd></div>` : ""}
         ${when && status === prerequisiteStates.waiting ? `<div><dt>再查</dt><dd>${esc(when)}（Hub 时间）</dd></div>` : ""}
       </dl>
-      ${link ? `<div class="tp-actions persona-task-links">${link}</div>` : ""}
+      ${link ? `<div class="tp-actions">${link}</div>` : ""}
     </section>`;
   }
 

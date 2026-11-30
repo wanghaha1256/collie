@@ -1903,7 +1903,8 @@
 
   if (window.__colliePersonaPreview?.feature("highlights")) {
     window.colliePersonaHighlights?.mount({
-      host: $("#super-search-btn"), icon: ico, esc, jump: (id) => jumpToEntry(id, true), formatTime: hhmm,
+      host: $("#super-search-btn"), menu: $("#collie-menu"), menuTrigger: $('[data-menu="collie-menu"]'),
+      icon: ico, esc, jump: (id) => jumpToEntry(id, true), formatTime: hhmm,
       getEntries: () => [...new Map([
         ...(window.__colliePersonaPreview.earlier || []), ...chatEntries(),
       ].map((entry) => [entry.id, entry])).values()],

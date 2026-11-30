@@ -54,9 +54,7 @@
 .persona-task-facts dt { color: var(--t-meta); }
 .persona-task-facts dd { margin: 0; min-width: 0; color: var(--fg); }
 
-.persona-task-links .tp-chip { background: var(--bg-2); }
-.persona-task-links .tp-chip:is(button, a[href]):hover { background: var(--bg-3); }
-.persona-task-links .tp-chip:focus-visible, .persona-task-previous summary:focus-visible {
+.persona-task-previous summary:focus-visible {
   outline: 2px solid var(--fg-3);
   outline-offset: 2px;
 }
@@ -79,6 +77,12 @@
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   .persona-task-section { font-size: var(--fs-meta); }
   .persona-task-head { min-height: 23px; }
-  .persona-task-previous summary { min-height: 44px; }
-  .persona-task-links .tp-chip { min-height: 44px; }
+  .persona-task-previous summary { position: relative; min-height: 32px; }
+  .persona-task-previous summary::after {
+    content: "";
+    position: absolute;
+    inset: 50% 0 auto;
+    height: 44px;
+    transform: translateY(-50%);
+  }
 }

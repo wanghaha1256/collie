@@ -44,7 +44,7 @@ async function page(path, enabled, scenario) {
   const marker = '<script src="/app.js"></script>';
   if (!html.includes(marker)) throw new Error("Collie script entry is missing");
   const css = modules.map((name) => `<link rel="stylesheet" href="/persona-${name}.css">`).join("\n");
-  const badge = '<style>.demo-badge{position:fixed;right:6px;bottom:6px;z-index:12;color:var(--t-secondary);background:var(--bg);border:var(--bw) solid var(--line);padding:3px 7px;border-radius:var(--btn-radius);font-size:var(--fs-small)}</style>';
+  const badge = '<style>.persona-preview-badge{flex:none;text-align:right;color:var(--t-secondary);background:var(--bg);border-top:var(--bw) solid var(--line);padding:5px max(12px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom));font-size:var(--fs-small)}</style>';
   const available = ["acceptance", "dispatch", "prerequisite", "highlights", "approval"];
   const activeScenario = available.includes(scenario) ? scenario : "";
   const fixtures = `<script>window.__colliePersonaPreview={enabled:${enabled},scenario:${JSON.stringify(activeScenario)}}</script>

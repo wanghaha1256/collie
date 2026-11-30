@@ -22,7 +22,7 @@
     return rows.reverse();
   }
 
-  function mount({ host, icon, esc, getEntries, getPending, jump, formatTime }) {
+  function mount({ host, menu, menuTrigger, icon, esc, getEntries, getPending, jump, formatTime }) {
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "icon-btn persona-highlights-trigger";
@@ -30,8 +30,16 @@
     trigger.setAttribute("aria-label", "重点回合");
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-controls", "persona-highlights");
-    trigger.innerHTML = icon("list-checks");
+    trigger.innerHTML = icon("scroll-text");
     host.before(trigger);
+
+    const menuItem = document.createElement("button");
+    menuItem.type = "button";
+    menuItem.className = "persona-highlights-menu-item";
+    menuItem.textContent = trigger.title;
+    menuItem.setAttribute("aria-haspopup", "dialog");
+    menuItem.setAttribute("aria-controls", "persona-highlights");
+    menu.prepend(menuItem);
 
     const dialog = document.createElement("dialog");
     dialog.id = "persona-highlights";
@@ -40,7 +48,7 @@
     dialog.innerHTML = `
       <header class="sheet-head"><h3 id="persona-highlights-title">重点回合</h3></header>
       <div class="sheet-body">
-        <div class="persona-highlight-filters" role="group" aria-label="按回合状态筛选"></div>
+        <div class="side-chips persona-highlight-filters" role="group" aria-label="按回合状态筛选"></div>
         <ul class="persona-highlight-list" aria-label="可跳转的回合"></ul>
         <p class="persona-highlight-empty" role="status" hidden>这一类还没有回合。</p>
       </div>
@@ -55,7 +63,7 @@
     function render() {
       filters.innerHTML = Object.entries(kinds).map(([kind, { label }]) => {
         const count = kind === "all" ? rows.length : rows.filter((row) => row.kind === kind).length;
-        return `<button type="button" class="chip" data-highlight-kind="${kind}" aria-pressed="${kind === selected}">${label}<span class="k">${count}</span></button>`;
+        return `<button type="button" class="${kind === selected ? "on" : ""}" data-highlight-kind="${kind}" aria-pressed="${kind === selected}">${label}<span class="k">${count}</span></button>`;
       }).join("");
       const matches = rows.filter((row) => selected === "all" || row.kind === selected);
       empty.hidden = !!matches.length;
@@ -67,12 +75,14 @@
       ).join("");
     }
 
-    trigger.addEventListener("click", () => {
+    function openHighlights() {
       selected = "all";
       rows = collect(getEntries(), getPending());
       render();
       dialog.showModal();
-    });
+    }
+    trigger.addEventListener("click", openHighlights);
+    menuItem.addEventListener("click", openHighlights);
     dialog.addEventListener("click", (e) => {
       const button = e.target.closest("button");
       if (button?.hasAttribute("data-highlight-close")) dialog.close();
@@ -86,7 +96,10 @@
         jump(button.dataset.highlightEntry);
       }
     });
-    dialog.addEventListener("close", () => trigger.focus({ preventScroll: true }));
+    dialog.addEventListener("close", () => {
+      const opener = trigger.getClientRects().length ? trigger : menuTrigger;
+      opener.focus({ preventScroll: true });
+    });
   }
 
   window.colliePersonaHighlights = { mount };
