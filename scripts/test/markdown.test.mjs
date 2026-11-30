@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import vm from "node:vm";
 
@@ -13,6 +14,26 @@ const md = createRenderer({
   ...context.window.collieHighlight.createHighlighter(esc),
 });
 const reply = (src) => md(src, { session: true });
+
+test("bare URL spans round-trip the original composer text", () => {
+  const { replaceBareURLs, unesc } = context.window.collieMarkdown;
+  for (const [src, links] of [
+    ["网址（https://example.com/a(b)?x=1&y=2）。\n下一行 🐈", ["https://example.com/a(b)?x=1&y=2"]],
+    ["<span>https://example.com/\"<img src=x> &amp; &#39;</span>", ["https://example.com/"]],
+    ["[https://example.com/a, https://example.org/#next]", ["https://example.com/a", "https://example.org/#next"]],
+    ["javascript:alert(1) & <em>文字</em>\t\n", []],
+  ]) {
+    const seen = [];
+    const html = replaceBareURLs(esc(src), (url) => {
+      seen.push(url);
+      return `<span>${esc(url)}</span>`;
+    });
+    const text = html.replace(/<\/?span>/g, "");
+    assert.deepEqual(seen, links);
+    assert.doesNotMatch(text, /[<>]/);
+    assert.equal(unesc(text), src);
+  }
+});
 
 test("separates headings and merges adjacent quote lines in session replies", () => {
   const src = "# One\n## Two\n### Three\n#### Four\n\n> **First**\n>\n> Second\n\n> Separate";
@@ -73,6 +94,76 @@ test("renders relative file links only in file previews", () => {
   assert.match(preview, /\[anchor\]\(#section\)/);
   assert.match(preview, /\[mail\]\(mailto:hello@example.com\)/);
   assert.doesNotMatch(render(src), /data-relative-file/);
+});
+
+test("file previews render relative Markdown and HTML images on the source machine", () => {
+  const options = { sourceLines: true, relativeFiles: true, fileImage: {
+    machine: "devbox", resolve: (path) => "/project/docs/" + path,
+  } };
+  const src = [
+    "![](shots/desktop.png)",
+    `<img src='  ./shots/mobile%20view.png  ' alt='Phone > desktop' width="260" height=160 loading="eager" onerror="alert(1)" style="display:none" />`,
+    `<img src="https://example.com/figure.png?x=1&amp;y=2" alt="Figure">`,
+    "[source](notes.md)",
+  ].join("\n");
+  const html = md(src, options);
+  assert.match(html, /data-source-line="1"><button[^>]*data-img="\/project\/docs\/shots\/desktop.png" data-img-machine="devbox"/);
+  assert.match(html, /data-img="\/project\/docs\/\.\/shots\/mobile view.png" data-img-machine="devbox"/);
+  assert.match(html, /alt="Phone &gt; desktop" width="260" height="160"/);
+  assert.doesNotMatch(html, /onerror|display:none|loading="eager"/);
+  assert.match(html, /<img class="md-img" src="https:\/\/example.com\/figure.png\?x=1&amp;y=2"/);
+  assert.match(html, /data-relative-file="notes.md"/);
+  assert.doesNotMatch(md(src), /<img\b/);
+  assert.match(md(src, { ...options, fileImage: { ...options.fileImage, machine: "" } }), /data-img-machine=""/);
+});
+
+test("file preview HTML emits only safe image attributes", () => {
+  const options = { sourceLines: true, relativeFiles: true, fileImage: {
+    machine: "", resolve: (path) => "/docs/" + path,
+  } };
+  const html = md([
+    `<img src="data:image/svg+xml,foo"><img src="  javascript:alert(1).png  ">`,
+    `<img src="//example.com/a.png"><img src="%2Fapi.png"><img src="x%00.png">`,
+    `<img src="local.png" alt='x" onerror="bad' width="9px" height="10%" srcset="external.png 2x">`,
+    "<iframe src=\"unsafe\"></iframe>",
+    "`<img src='inline.png'>`",
+    "```html", "<img src='fenced.png'>", "```",
+  ].join("\n"), options);
+  assert.equal((html.match(/<img\b/g) || []).length, 1);
+  assert.match(html, /<img class="md-img" alt="x&quot; onerror=&quot;bad">/);
+  assert.doesNotMatch(html, /<iframe|srcset=|width=|height=|data-img-url=/);
+});
+
+test("file preview scans successive and unclosed image tags within one second", () => {
+  const options = { fileImage: { machine: "", resolve: (path) => "/docs/" + path } };
+  const unclosed = '<img x '.repeat(20_000);
+  const valid = '<img src="a.png"> '.repeat(5_000);
+  const start = performance.now();
+  const literal = md(unclosed + ">" + valid, options);
+  const openOnly = md(unclosed, options);
+  const elapsed = performance.now() - start;
+  assert.equal((literal.match(/<img\b/g) || []).length, 5_000);
+  assert.doesNotMatch(openOnly, /<img\b/);
+  assert.ok(elapsed < 1_000, `image scan took ${elapsed.toFixed(0)} ms`);
+});
+
+test("preview images stay out of other Markdown attributes", () => {
+  const tag = `<img src="shot.png" alt="screenshot">`;
+  const html = md(`[link](https://example.com/${tag}) ![${tag}](other.png)`, {
+    relativeFiles: true, fileImage: { machine: "", resolve: (path) => "/docs/" + path },
+  });
+  assert.doesNotMatch(html, /(?:href|alt)="[^"]*<button/);
+  assert.equal((html.match(/<img\b/g) || []).length, 2);
+});
+
+test("an HTML image in a Markdown link uses its alt text as the link label", () => {
+  const tag = `<img src="shot.png" alt="UI &amp; UX">`;
+  const html = md(`[${tag}](https://example.com/) [${tag}](notes.md)`, {
+    relativeFiles: true, fileImage: { machine: "", resolve: (path) => "/docs/" + path },
+  });
+  assert.match(html, /<a href="https:\/\/example.com\/"[^>]*>UI &amp; UX<\/a>/);
+  assert.match(html, /data-relative-file="notes.md">UI &amp; UX<\/a>/);
+  assert.doesNotMatch(html, /<button/);
 });
 
 test("renders validated inbox links in the current app tab", () => {

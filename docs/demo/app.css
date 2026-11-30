@@ -1295,11 +1295,28 @@ a.event:hover { background: var(--bg-2); color: var(--fg); }
 }
 .cbox:focus-within { border-color: var(--composer-focus); }
 .composer.drop .cbox { border-color: var(--accent); border-style: dashed; }
+.composer textarea, .composer-link-preview {
+  font-size: var(--fs-body); line-height: var(--lh-ui); padding: 12px 16px 4px;
+}
 .composer textarea {
-  resize: none; max-height: calc(var(--vh) * .4); min-height: 44px; font-size: var(--fs-body); line-height: var(--lh-ui); padding: 12px 16px 4px;
+  resize: none; max-height: calc(var(--vh) * .4); min-height: 44px;
   border: 0; border-radius: calc(18px * var(--round)); background: transparent; box-shadow: none; outline: none;
 }
 .composer textarea:hover, .composer textarea:focus { border-color: transparent; box-shadow: none; }
+.composer-editor { position: relative; isolation: isolate; }
+.composer-editor textarea { display: block; position: relative; }
+.composer-editor textarea, .composer-link-preview { white-space: pre-wrap; overflow-wrap: break-word; }
+.composer-link-preview {
+  position: absolute; inset: 0; z-index: 1; overflow: hidden; pointer-events: none;
+}
+@media (forced-colors: none) {
+  .composer-editor:not(.is-composing) .composer-link-preview:not([hidden]) + textarea { color: transparent; caret-color: var(--fg); }
+  .composer-editor:not(.is-composing) .composer-link-preview:not([hidden]) + textarea::selection {
+    color: transparent; background: color-mix(in srgb, var(--accent) 25%, var(--bg));
+  }
+}
+.composer-editor.is-composing .composer-link-preview { visibility: hidden; }
+@media (forced-colors: active) { .composer-link-preview { display: none; } }
 .cbar { display: flex; align-items: center; gap: 4px; padding: 4px 8px 8px; }
 .cbar .spacer { flex: 1; }
 /* The dispatch chips scroll sideways on narrow screens; send stays put. */
@@ -1548,7 +1565,8 @@ a:is(.fpath, .url):hover > code.code-link, a:is(.fpath, .url):focus-visible > co
 }
 .md-table:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 28%, transparent); outline-offset: 2px; border-radius: calc(6px * var(--round)); }
 
-a.url { color: var(--accent, inherit); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 2px; word-break: break-all; }
+:is(a.url, .composer-link-preview span) { color: var(--accent, inherit); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 2px; }
+a.url { word-break: break-all; }
 .msg.user a.url { color: inherit; text-decoration-color: currentColor; }
 a.url:hover { text-decoration-color: currentColor; }
 .field > label { display: block; font-size: var(--fs-small); font-weight: var(--fw-strong); color: var(--t-secondary); margin-bottom: 8px; }
@@ -1768,7 +1786,7 @@ a.foot-status:hover, a.foot-status.active { background: var(--bg-3); }
 
 :root[data-text="small"] { --msg-fs: calc(var(--fs-msg) - 1px); --msg-fs-m: calc(var(--fs-msg-m) - 1px); }
 :root[data-text="large"] { --msg-fs: calc(var(--fs-msg) + 2px); --msg-fs-m: calc(var(--fs-msg-m) + 1.5px); }
-:root[data-text="large"] .composer textarea { font-size: var(--fs-lead); }
+:root[data-text="large"] .composer :is(textarea, .composer-link-preview) { font-size: var(--fs-lead); }
 
 /* preferences */
 .prefs { max-width: 680px; }
@@ -1916,7 +1934,9 @@ select.picked { display: none; }
 .detail:not(.chat-mode) .composer { padding: 8px 12px 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 .detail:not(.chat-mode) .cbox { flex-direction: row; flex-wrap: wrap; align-items: center; border-radius: calc(12px * var(--round)); box-shadow: none; }
 .detail:not(.chat-mode) .cbox .files { width: 100%; }
-.detail:not(.chat-mode) .composer textarea { flex: 1; min-width: min(160px, 100%); min-height: 40px; padding: 9px 12px; font: var(--fs-meta)/calc(var(--lh-code) - 0.05) var(--mono); }
+.detail:not(.chat-mode) .composer-editor { flex: 1; min-width: min(160px, 100%); }
+.detail:not(.chat-mode) .composer textarea { min-height: 40px; }
+.detail:not(.chat-mode) .composer :is(textarea, .composer-link-preview) { padding: 9px 12px; font: var(--fs-meta)/calc(var(--lh-code) - 0.05) var(--mono); }
 .detail:not(.chat-mode) .cbar { padding: 0 5px 0 0; }
 .detail:not(.chat-mode) .cbar .spacer { display: none; }
 
@@ -2293,7 +2313,7 @@ select.picked { display: none; }
 
 @media (pointer: coarse) {
   /* Below 16px, iOS zooms the page in on focus. */
-  input:where(:not([type=checkbox], [type=radio])), .policy input[data-f=source], textarea, select, .composer textarea { font-size: var(--fs-lead); }
+  input:where(:not([type=checkbox], [type=radio])), .policy input[data-f=source], textarea, select, .composer textarea, .composer-link-preview { font-size: var(--fs-lead); }
   input:where(:not([type=checkbox], [type=radio])), select, .pick:not(.chip), .btn.small, .seg, .chip-btn, .tm-days button, .machine-pick button, .dir .icon-btn { height: 36px; }
   .tm-days button, .dir .icon-btn { width: 36px; }
   .seg button { height: 32px; }
