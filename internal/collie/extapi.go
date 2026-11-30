@@ -41,6 +41,8 @@ func (s *Server) extRoutes(mux *http.ServeMux) {
 	api("GET /api/ext/{id}/bot-avatar/{bot}", s.extBotAvatar)
 	api("GET /api/ext/lark-bot/personal", s.larkBotPersonal)
 	api("POST /api/ext/lark-bot/personal", s.larkBotPersonal)
+	api("GET /api/ext/lark-bot/agent", s.larkBotAgent)
+	api("POST /api/ext/lark-bot/agent", s.larkBotAgent)
 	api("GET /api/ext/{id}/icon", s.extIcon)
 	api("GET /api/ext/{id}/avatar", s.extAvatar)
 	api("POST /api/ext/{id}/avatar", s.extSetAvatar)
@@ -345,6 +347,7 @@ type convView struct {
 	SendMedia    string `json:"send_media,omitempty"` // "all" | "none"
 	NoFooter     bool   `json:"no_footer,omitempty"`
 	PersonalSend bool   `json:"personal_send,omitempty"`
+	BotAgent     bool   `json:"bot_agent,omitempty"`
 }
 
 func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) {
@@ -353,11 +356,9 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) {
 	hides := map[string][]string{}
 	readBack := map[string]bool{} // extensions that mark what you read here read in the app too
 	for _, c := range convs {
-		sendAs, sendMedia, noFooter := s.ext.convSendCaps(c)
-		v := convView{InboxConv: s.ext.displayConversation(c), Label: c.Ext, Avatar: s.ext.convAvatarPath(c), SendAs: sendAs, SendMedia: sendMedia, NoFooter: noFooter, PersonalSend: s.ext.personalRoute(c) != nil}
+		v := s.convView(c)
 		v.ReadTopics = nil // comment positions are scoped to an opened conversation
 		if m := s.ext.manifest(c.Ext); m != nil {
-			v.Label = extLabel(m)
 			if _, ok := hides[c.Ext]; !ok {
 				cfg := s.ext.setting(c.Ext).Config
 				hides[c.Ext] = m.hides(cfg)
@@ -558,6 +559,9 @@ func (s *Server) inboxSetConv(w http.ResponseWriter, r *http.Request) {
 func (s *Server) convView(c InboxConv) convView {
 	sendAs, sendMedia, noFooter := s.ext.convSendCaps(c)
 	v := convView{InboxConv: s.ext.displayConversation(c), Label: c.Ext, Avatar: s.ext.convAvatarPath(c), SendAs: sendAs, SendMedia: sendMedia, NoFooter: noFooter, PersonalSend: s.ext.personalRoute(c) != nil}
+	if c.Ext == larkBotID {
+		v.BotAgent = s.ext.larkBotRoute(c, s.ext.setting(larkBotID)).profile.Enabled
+	}
 	if m := s.ext.manifest(c.Ext); m != nil {
 		v.Label = extLabel(m)
 	}
