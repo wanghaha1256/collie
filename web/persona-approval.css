@@ -1,0 +1,17 @@
+.persona-approval-context {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: var(--bw) solid var(--line);
+  border-radius: calc(8px * var(--round));
+  background: var(--bg-2);
+}
+.persona-approval-context dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 0;
+  font-size: var(--fs-meta);
+  line-height: var(--lh-ui);
+}
+.persona-approval-context dt { color: var(--t-secondary); }
+.persona-approval-context dd { margin: 0; color: var(--fg); overflow-wrap: anywhere; }

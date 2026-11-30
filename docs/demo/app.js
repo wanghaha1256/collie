@@ -1847,13 +1847,15 @@
     const sr = sc.getBoundingClientRect(), mr = m.getBoundingClientRect();
     return Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + (mr.top - sr.top) - Math.max(24, (sc.clientHeight - mr.height) / 2)));
   }
-  async function jumpToEntry(id) {
+  async function jumpToEntry(id, includeEvents = false) {
     if (!id) return;
     const seq = ++jumpSeq;
     activeCollieRestore = null;
     pendingOpen = false;
     renderPendingBar();
-    const sel = `#v-collie .msg[data-id="${CSS.escape(id)}"]`;
+    const key = CSS.escape(id);
+    const sel = `#v-collie .msg[data-id="${key}"]`
+      + (includeEvents ? `, #v-collie .event[data-persona-event="${key}"]` : "");
     // Folded into a run, or in the run open beside: show it there.
     const inRun = () => runs.folded.has(id) || (!!runOpen && runs.member.get(id) === runOpen.root);
     if (inRun()) { openRun(runs.member.get(id), id); return; }
@@ -1897,6 +1899,16 @@
         document.querySelector(sel)?.classList.remove("flash");
       }
     }, 1600);
+  }
+
+  if (window.__colliePersonaPreview?.feature("highlights")) {
+    window.colliePersonaHighlights?.mount({
+      host: $("#super-search-btn"), icon: ico, esc, jump: (id) => jumpToEntry(id, true), formatTime: hhmm,
+      getEntries: () => [...new Map([
+        ...(window.__colliePersonaPreview.earlier || []), ...chatEntries(),
+      ].map((entry) => [entry.id, entry])).values()],
+      getPending: activePending,
+    });
   }
 
   // ───────────────────────────── Collie conversation search
@@ -2170,6 +2182,7 @@
         <div class="tp-top"><button type="button" class="tp-name" title="在记忆里打开 ${esc(f.name)}">${esc(t.title)}</button>${st ? `<span class="tp-st ${state}"><span class="dot ${st[1]}"></span>${st[0]}</span>` : ""}</div>
         ${sum ? `<div class="tp-sum"><span class="tp-k">${sum[0]}</span>${esc(sum[1])}</div>` : ""}
         ${meta || ws.length ? `<div class="tp-foot">${meta}${ws.map(taskChipHTML).join("")}</div>` : ""}
+        ${taskDraftHTML(followup)}
         ${taskFollowupHTML(followup)}</div>`;
     };
     const tally = TASK_ORDER.filter((k) => TASK_STATE[k] && k !== "idle").map((k) => [k, tasks.filter((x) => x.state === k).length]).filter(([, n]) => n);
@@ -2177,6 +2190,14 @@
       ${!taskFiles ? `<div class="tp-empty">${taskErr ? "读取失败：" + esc(taskErr) : "加载中…"}</div>`
         : tasks.length ? tasks.map(row).join("") : `<div class="tp-empty">没有进行中的任务<span>Collie 接下的活会列在这里，一件事一条。</span></div>`}
       ${taskFiles ? `<button type="button" class="tp-more" data-task="">在「记忆」里查看全部，包括已完成的</button>` : ""}`;
+  }
+  function taskDraftHTML(followup) {
+    const preview = window.__colliePersonaPreview;
+    if (!preview?.enabled || !followup) return "";
+    return window.colliePersonaTasks?.render({
+      persona_acceptance: preview.feature("acceptance") && followup.persona_acceptance,
+      persona_prerequisite: preview.feature("prerequisite") && followup.persona_prerequisite,
+    }, { esc, icon: ico }) || "";
   }
   function taskFollowupHTML(f) {
     if (!f) return `<div class="tp-followup">待补跟进</div>`;
@@ -2324,6 +2345,7 @@
   }
   taskBtn.addEventListener("click", () => toggleTaskPanel(taskPanel.hidden));
   taskPanel.addEventListener("click", (e) => {
+    if (window.__colliePersonaPreview?.enabled && window.colliePersonaTasks?.handleClick(e, openTaskFile)) return;
     const decision = e.target.closest("[data-task-decision]");
     if (decision) {
       toggleTaskPanel(false);
@@ -2791,6 +2813,9 @@
       closeHeaderStatus({ restoreFocus: inPanel });
     }
   });
+  if (window.__colliePersonaPreview?.feature("dispatch")) {
+    window.colliePersonaDispatch?.mount({ form: $("#super-composer"), input: $("#super-input") });
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") maybeRefreshHeaderStatus();
   });
@@ -3004,12 +3029,14 @@
           const contents = `<span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span>`;
           const text = `<span>${esc(e.text)}${e.pane_id && pane ? " · 查看原会话 →" : ""}</span>`;
           const workerState = state ? `<span class="wstate">${state}</span>` : "";
+          const highlightAnchor = e.id && window.__colliePersonaPreview?.feature("highlights")
+            ? ` data-persona-event="${esc(e.id)}"` : "";
           const receipt = receiptHTML(e);
           if (receipt) {
             const topic = tag.startsWith("a ") ? `<${tag} class="event-link">${text}</a>` : text;
-            html += `<div class="event has-receipt">${contents}<div class="event-delivery">${topic}${workerState}${receipt}</div></div>`;
+            html += `<div class="event has-receipt"${highlightAnchor}>${contents}<div class="event-delivery">${topic}${workerState}${receipt}</div></div>`;
           } else {
-            html += `<${tag} class="event ${e.tone === "error" ? "error" : ""}">${contents}${text}${workerState}</${tag.split(" ")[0]}>`;
+            html += `<${tag} class="event ${e.tone === "error" ? "error" : ""}"${highlightAnchor}>${contents}${text}${workerState}</${tag.split(" ")[0]}>`;
           }
         }
       }
@@ -3020,7 +3047,7 @@
       const items = needs.map((a) => {
         const got = superAsks.get(a.pane_id);
         if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
-        if (got?.a) return superAskHTML(got.a, a, got.sig);
+        if (got?.a) return superAskHTML(got.a, a, got.sig, personaApprovalHTML(got.a));
         // Its dialog is still being read: a stand-in now would be swapped for the card a moment later.
         if (got?.a === undefined) return "";
         return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
@@ -3194,7 +3221,12 @@
     return `<span class="pill approval-mark ${esc(tone === "danger" ? "bad" : tone)}">${esc(label)}</span>`;
   }
 
-  function superAskHTML(a, agent, sig) {
+  function personaApprovalHTML(approval) {
+    return window.__colliePersonaPreview?.feature("approval")
+      ? window.colliePersonaApproval?.render(approval.persona_context, { esc }) || "" : "";
+  }
+
+  function superAskHTML(a, agent, sig, contextHTML = "") {
     const { q, blocks } = readDialog(a.question);
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
     const choices = sig ? (a.choices || []) : [];
@@ -3203,6 +3235,7 @@
       <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(title(agent))}</span><span>需要你确认</span><span class="spacer"></span>
         <a href="#/p/${encodeURIComponent(agent.pane_id)}">打开 →</a></div>
       <div class="ask-q"><div class="q">${esc(q)}</div>${approvalMarkHTML(a.mark)}${body ? `<div class="ctx">${body}</div>` : ""}</div>
+      ${contextHTML}
       ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button type="button" class="choice ${c.current ? "current" : ""}" data-choice="${i}" data-label="${esc(c.label)}">
           <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
         <div class="ask-keys"><button type="button" data-k="esc">Esc 取消</button></div>`
@@ -10091,7 +10124,7 @@
       html = `<div class="live-working"><span class="dot working"></span><pre>${esc(l.tail)}</pre><span class="meta"></span></div>`;
     } else if (l.status === "blocked" && l.approval) {
       const v = find(current);
-      html = askHTML(l.approval, v ? title(v) : "agent", l.approval_sig);
+      html = askHTML(l.approval, v ? title(v) : "agent", l.approval_sig, personaApprovalHTML(l.approval));
     }
     // Live updates arrive every second (the agent's clock ticks); redrawing
     // an unchanged card would make it jump. One that changes (the cursor
@@ -10175,7 +10208,7 @@
 
   // A calm decision sheet: the question as the title, the dialog's text
   // reflowed under it, the choices as a list.
-  function askHTML(a, who, sig) {
+  function askHTML(a, who, sig, contextHTML = "") {
     const { q, blocks } = readDialog(a.question);
     const choices = sig ? (a.choices || []) : [];
     const needsSignature = !sig && a.choices?.length;
@@ -10184,6 +10217,7 @@
       <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(who)}</span><span>需要你确认</span><span class="spacer"></span>
         <button data-raw>${showRaw ? "收起终端" : "查看终端"}</button></div>
       <div class="ask-q"><div class="q">${esc(q)}</div>${approvalMarkHTML(a.mark)}${body ? `<div class="ctx">${body}</div>` : ""}</div>
+      ${contextHTML}
       ${showRaw ? `<pre class="ask-raw">${esc(a.screen)}</pre>` : ""}
       ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button class="choice ${c.current ? "current" : ""}" data-choice="${i}" data-label="${esc(c.label)}">
           <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>

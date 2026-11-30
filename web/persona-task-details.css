@@ -1,0 +1,84 @@
+.persona-task-section {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 5px 0;
+  padding: 9px 10px;
+  border: var(--bw) solid var(--line);
+  border-radius: calc(8px * var(--round));
+  background: var(--bg);
+  color: var(--t-secondary);
+  line-height: var(--lh-ui);
+  overflow-wrap: anywhere;
+  cursor: default;
+}
+
+.persona-task-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg);
+}
+
+.persona-task-head > svg, .persona-task-previous svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--t-icon);
+}
+
+.persona-task-head strong, .persona-task-target strong { font-weight: var(--fw-medium); }
+.persona-task-head .persona-task-pill { margin-inline-start: auto; flex: none; }
+
+.persona-task-meta, .persona-task-target {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.persona-task-meta > span:first-child, .persona-task-target > span {
+  flex: none;
+  color: var(--t-meta);
+}
+
+.persona-task-target > strong { min-width: 0; color: var(--fg); }
+
+.persona-task-facts { display: grid; gap: 4px; margin: 0; }
+.persona-task-facts > div {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 7px;
+}
+
+.persona-task-facts dt { color: var(--t-meta); }
+.persona-task-facts dd { margin: 0; min-width: 0; color: var(--fg); }
+
+.persona-task-links .tp-chip { background: var(--bg-2); }
+.persona-task-links .tp-chip:is(button, a[href]):hover { background: var(--bg-3); }
+.persona-task-links .tp-chip:focus-visible, .persona-task-previous summary:focus-visible {
+  outline: 2px solid var(--fg-3);
+  outline-offset: 2px;
+}
+
+.persona-task-previous { border-top: var(--bw) solid var(--line); color: var(--t-meta); }
+.persona-task-previous summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+  list-style: none;
+  min-height: 25px;
+  cursor: pointer;
+}
+
+.persona-task-previous summary::-webkit-details-marker { display: none; }
+.persona-task-previous[open] summary svg { transform: rotate(180deg); }
+.persona-task-previous p { margin: 0 0 3px; }
+
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  .persona-task-section { font-size: var(--fs-meta); }
+  .persona-task-head { min-height: 23px; }
+  .persona-task-previous summary { min-height: 44px; }
+  .persona-task-links .tp-chip { min-height: 44px; }
+}

@@ -1,0 +1,59 @@
+.persona-dispatch .persona-dispatch-match {
+  display: grid;
+  gap: 5px;
+  margin: 12px 24px 0;
+  padding: 12px;
+  border: var(--bw) solid var(--line);
+  border-radius: calc(12px * var(--round));
+  background: var(--bg-2);
+}
+
+.persona-dispatch-task {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.persona-dispatch-task strong {
+  flex: 1 1 auto;
+  font-size: var(--fs-body);
+  font-weight: var(--fw-strong);
+  overflow-wrap: anywhere;
+}
+
+.persona-dispatch-match p {
+  margin: 0;
+  color: var(--t-secondary);
+  font-size: var(--fs-meta);
+  overflow-wrap: anywhere;
+}
+
+.persona-dispatch-match [data-match-id],
+.persona-dispatch-match [data-match-source] {
+  color: var(--t-meta);
+  font-size: var(--fs-small);
+}
+
+.persona-dispatch #persona-dispatch-reason {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: var(--bw) solid var(--line-2);
+  border-radius: var(--btn-radius);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  resize: vertical;
+}
+
+.persona-dispatch [data-reason-error] {
+  padding: 0;
+}
+
+.persona-dispatch a.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}

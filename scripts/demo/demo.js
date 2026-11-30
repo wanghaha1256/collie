@@ -151,6 +151,7 @@
     { id: "e80", role: "user", thread: "chat:main", text: "明天早上提醒我看一下 v1.4 的发布清单。", at: ago(60 * 18) },
     { id: "e81", role: "collie", thread: "chat:main", text: "好，明早 09:00 提醒你。", at: ago(60 * 18) },
   ];
+  window.__colliePersonaPreview?.addHistory(earlierEntries);
   const entries = [
     entry("user", "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。\n\n附件：\n/home/alex/.collie/uploads/20261119/a1b2c3-ci-failure.png\n/home/alex/.collie/uploads/20261119/d4e5f6-query-plan.png", { at: ago(15) }),
     entry("collie", "好，分两路并行：\n\n- **fix-flaky-test**（Codex · devbox）查 `TestOrdersPagination` 为什么偶发失败\n- **release-notes**（Claude · macbook）按 v1.3 以来的提交写发布说明\n\n有结果我再告诉你。", { at: ago(14.5) }),
@@ -294,6 +295,7 @@
       screen: "  Would you like to run the following command?\n\n  $ go test ./internal/orders/...\n\n› 1. Yes, proceed\n  2. Yes, and don't ask again for this command\n  3. No, and tell Codex what to do differently",
     },
   };
+  window.__colliePersonaPreview?.addApprovalContext(approvals);
   const demoLogLines = Array.from({ length: 58 }, (_, i) => {
     const mm = String(Math.floor(i / 4)).padStart(2, "0"), ss = String((i * 13) % 60).padStart(2, "0");
     if (i % 9 === 0) return `12:${mm}:${ss} \x1b[33mWARN\x1b[0m  slow query orders_by_created_at (${110 + i}ms)`;
@@ -396,6 +398,7 @@
     "tasks/v1.4-release.md": { status: "waiting", detail: "确认是否直接开 PR", next_at: later(60 * 18), version: 1 },
     "tasks/e2e-linux.md": { status: "review", detail: "核对 3 条截图差异", next_at: later(30), version: 1 },
   };
+  window.__colliePersonaPreview?.addTaskDetails(taskFollowup, now);
   const settings = {
     bin: "collie", hook_key: "demo-key", router_dir: "~/.collie/router",
     policies: [{ source: "chat", action: "respond" }, { source: "github", action: "candidate" }, { source: "timer", action: "respond" }],
@@ -1086,6 +1089,12 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "POST") timers.push({ id: "tm" + (++seq), spec: body.spec, text: body.text, target: body.target, enabled: true, next_run: later(60), owner: "you" });
       return json({ timers });
     }
+    if (window.__colliePersonaPreview && p === "/api/super/decision" && q.has("pane")) {
+      const pane = q.get("pane");
+      const approval = approvals[pane];
+      const asking = approval && agents.some((agent) => agent.pane_id === pane && agent.status === "blocked");
+      return json({ pane, kind: "dialog", status: asking ? "open" : "done" });
+    }
     if (p === "/api/super/decision" && q.get("id") === taskDecision.id) {
       const open = computePending().some((e) => e.id === taskDecision.id);
       return json({ id: taskDecision.id, kind: "options", status: open ? "open" : "done", options: taskDecision.options });
@@ -1337,6 +1346,13 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     addEventListener("DOMContentLoaded", () => {
       const b = document.createElement("a");
       b.href = "../"; b.className = "demo-badge"; b.textContent = "演示 · 数据是虚构的 · 返回主页";
+      const preview = window.__colliePersonaPreview;
+      if (preview) {
+        const other = new URL(location.href);
+        other.searchParams.set("variant", preview.enabled ? "baseline" : "draft");
+        b.href = other.href;
+        b.textContent = preview.enabled ? "模拟数据 · 查看现有界面" : "模拟数据 · 查看草稿";
+      }
       document.body.append(b);
     });
   }
