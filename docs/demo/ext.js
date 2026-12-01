@@ -467,16 +467,28 @@
         <button type="button" class="inbox-help-btn${helpOpen ? " on" : ""}" data-inbox-help aria-expanded="${!!helpOpen}" title="收件箱使用说明">${ico("help-circle")}<span>说明</span></button>
       </nav>`;
   }
+  function filterChipsHTML(label, options, selected) {
+    const html = options.map(({ key, label, icon, count, tone = "" }) => {
+      const on = key === selected;
+      return `<button type="button" class="inbox-chip${on ? " on" : ""}" data-inbox-sub="${esc(key)}"${on ? ' aria-current="true"' : ""}>${ico(icon)}<span>${esc(label)}</span><span class="inbox-nav-n${tone ? " " + tone : ""}">${count}</span></button>`;
+    }).join("");
+    return `<div class="inbox-chips" role="toolbar" aria-label="${esc(label)}">${html}</div>`;
+  }
+
+  function filterRailHTML(key, chips) {
+    const arrow = (direction, icon, label) => `<button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="${direction}" aria-label="${label}" aria-disabled="true" title="${label}">${ico(icon)}</button>`;
+    return `<div class="inbox-filter-rail" data-inbox-filters="${esc(key)}">${arrow(-1, "chevron-left", "向左滚动筛选")}${chips}${arrow(1, "chevron-right", "向右滚动筛选")}</div>`;
+  }
+
   // A channel's filters, with icons and how many chats each lists.
   function inboxFiltersHTML(p) {
     if (p.on || !p.ch) return "";
-    const chip = ([k, l, pick, icon, mixed]) => {
-      if (mixed && !p.ch.mixed) return "";
-      const n = p.ch.convs.filter(pick).length, on = p.sub === k;
-      const tone = n && k === "at" ? " attn" : n && k && k !== "pinned" ? " info" : "";
-      return `<button type="button" class="inbox-chip${on ? " on" : ""}" data-inbox-sub="${esc(k)}"${on ? ' aria-current="true"' : ""}>${ico(icon)}<span>${esc(l)}</span><span class="inbox-nav-n${tone}">${n}</span></button>`;
-    };
-    return `<div class="inbox-chips" role="toolbar" aria-label="筛选${esc(p.ch.label)}会话">${SUBS.map(chip).join("")}</div>`;
+    const options = SUBS.filter(([, , , , mixed]) => !mixed || p.ch.mixed).map(([key, label, pick, icon]) => {
+      const count = p.ch.convs.filter(pick).length;
+      const tone = count && key === "at" ? "attn" : count && key && key !== "pinned" ? "info" : "";
+      return { key, label, icon, count, tone };
+    });
+    return filterChipsHTML(`筛选${p.ch.label}会话`, options, p.sub);
   }
 
   const inboxUnreadTitle = (n, muted) => `${n} 条未读${muted ? "（免打扰）" : ""}`;
@@ -550,9 +562,8 @@
     const helpBar = helpOpen ? inboxHelp(r) : "";
     const chLabel = p.on ? AI_HANDLED_LABEL : p.ch?.label || "";
     const filters = inboxFiltersHTML(p);
-    const arrow = (direction, icon, label) => `<button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="${direction}" aria-label="${label}" aria-disabled="true" title="${label}">${ico(icon)}</button>`;
     const head = filters
-      ? `<div class="inbox-filter-rail" data-inbox-filters="${esc(p.ch.id)}">${arrow(-1, "chevron-left", "向左滚动筛选")}${filters}${arrow(1, "chevron-right", "向右滚动筛选")}</div>`
+      ? filterRailHTML(p.ch.id, filters)
       : `<div class="inbox-head"><span class="inbox-head-t">${esc(chLabel)}<span class="muted">${shown.length}</span></span></div>`;
     const search = `<div class="inbox-search">
         ${ico("search")}
@@ -852,5 +863,5 @@
   // A small logo beside an extension's name, once its list has been read.
   function logo(id) { const u = icons[id]; return u ? `<img class="src-logo" src="${esc(u)}" alt="">` : ""; }
 
-  window.collieExt = { usesSecretLogin, signupAvatarField, init, shortTime, githubChannels: (r, help) => ({ nav: channelsHTML({ chs: channels(r), github: true }, r, help), help: help ? inboxHelp(r) : "" }), hooksList, extPage, replyPage, marketsHTML, pageHead, inboxHTML, inboxListRowsHTML, syncInboxUnreadBadge, inboxFiltersHTML, inboxShown, inboxPlace, convHTML, detailHTML, timerChannels, wechatAvatarField, label, logo, learn, stateOf };
+  window.collieExt = { usesSecretLogin, signupAvatarField, init, shortTime, githubChannels: (r, help) => ({ nav: channelsHTML({ chs: channels(r), github: true }, r, help), help: help ? inboxHelp(r) : "" }), hooksList, extPage, replyPage, marketsHTML, pageHead, inboxHTML, inboxListRowsHTML, syncInboxUnreadBadge, inboxFiltersHTML, filterRailHTML, filterChipsHTML, inboxShown, inboxPlace, convHTML, detailHTML, timerChannels, wechatAvatarField, label, logo, learn, stateOf };
 })();

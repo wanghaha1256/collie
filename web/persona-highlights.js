@@ -1,9 +1,9 @@
 (() => {
   const kinds = {
-    all: { label: "全部" },
-    pending: { label: "待你处理", tone: "attn" },
-    failed: { label: "失败", tone: "bad" },
-    delivered: { label: "交付", tone: "ok" },
+    all: { label: "全部", icon: "messages-square" },
+    pending: { label: "待你处理", icon: "message-square-dot", tone: "attn" },
+    failed: { label: "失败", icon: "circle-alert", tone: "info" },
+    delivered: { label: "交付", icon: "circle-check", tone: "info" },
   };
 
   function collect(entries, pending) {
@@ -22,84 +22,90 @@
     return rows.reverse();
   }
 
-  function mount({ host, menu, menuTrigger, icon, esc, getEntries, getPending, jump, formatTime }) {
-    const trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.className = "icon-btn persona-highlights-trigger";
-    trigger.title = "重点回合";
-    trigger.setAttribute("aria-label", "重点回合");
-    trigger.setAttribute("aria-haspopup", "dialog");
-    trigger.setAttribute("aria-controls", "persona-highlights");
-    trigger.innerHTML = icon("scroll-text");
-    host.before(trigger);
-
+  function mount({ menu, menuTrigger, icon, getEntries, getPending, jump, pendingRowHTML, narrow }) {
     const menuItem = document.createElement("button");
     menuItem.type = "button";
-    menuItem.className = "persona-highlights-menu-item";
-    menuItem.textContent = trigger.title;
+    menuItem.textContent = "重点回合";
     menuItem.setAttribute("aria-haspopup", "dialog");
     menuItem.setAttribute("aria-controls", "persona-highlights");
     menu.prepend(menuItem);
 
     const dialog = document.createElement("dialog");
     dialog.id = "persona-highlights";
-    dialog.className = "sheet persona-highlights";
+    dialog.className = "sheet";
     dialog.setAttribute("aria-labelledby", "persona-highlights-title");
-    dialog.innerHTML = `
-      <header class="sheet-head"><h3 id="persona-highlights-title">重点回合</h3></header>
-      <div class="sheet-body">
-        <div class="side-chips persona-highlight-filters" role="group" aria-label="按回合状态筛选"></div>
-        <ul class="persona-highlight-list" aria-label="可跳转的回合"></ul>
-        <p class="persona-highlight-empty" role="status" hidden>这一类还没有回合。</p>
-      </div>
-      <footer class="sheet-foot"><button type="button" class="btn" data-highlight-close>关闭</button></footer>`;
+    dialog.innerHTML = `<form method="dialog">
+      <header class="sheet-head"><h3 id="persona-highlights-title">重点回合</h3>
+        <button class="icon-btn" value="close" aria-label="关闭" title="关闭" autofocus>${icon("x")}</button>
+      </header>
+      <div class="field" data-highlight-filters hidden></div>
+      <div class="sheet-body"><div class="field" data-highlight-list></div></div>
+    </form>`;
     document.body.append(dialog);
-    const filters = dialog.querySelector(".persona-highlight-filters");
-    const list = dialog.querySelector(".persona-highlight-list");
-    const empty = dialog.querySelector(".persona-highlight-empty");
+    const filters = dialog.querySelector("[data-highlight-filters]");
+    const list = dialog.querySelector("[data-highlight-list]");
+    const filterRail = window.collieInboxFilters.bind(filters, narrow);
+    const empty = (text) => `<div class="empty-row" role="status">${text}</div>`;
     let selected = "all";
     let rows = [];
+    let request = 0;
 
-    function render() {
-      filters.innerHTML = Object.entries(kinds).map(([kind, { label }]) => {
-        const count = kind === "all" ? rows.length : rows.filter((row) => row.kind === kind).length;
-        return `<button type="button" class="${kind === selected ? "on" : ""}" data-highlight-kind="${kind}" aria-pressed="${kind === selected}">${label}<span class="k">${count}</span></button>`;
-      }).join("");
-      const matches = rows.filter((row) => selected === "all" || row.kind === selected);
-      empty.hidden = !!matches.length;
-      list.innerHTML = matches.map(({ id, kind, title, at }) =>
-        `<li><button type="button" class="persona-highlight-row" data-highlight-entry="${esc(id)}">
-          <span class="pill ${kinds[kind].tone}">${kinds[kind].label}</span>
-          <span class="persona-highlight-text">${esc(title)}</span><span class="persona-highlight-time">${esc(at ? formatTime(at) : "")}</span>
-        </button></li>`
-      ).join("");
+    function renderRows() {
+      const matches = selected === "all" ? rows : rows.filter((row) => row.kind === selected);
+      list.innerHTML = matches.length ? matches.map(({ id, kind, title, at }) => {
+        const label = kinds[kind].label;
+        const lead = kind === "pending" ? '<span class="pending-dot"></span>'
+          : `<span class="pending-pin-ico" title="${label}">${icon(kinds[kind].icon)}</span>`;
+        return pendingRowHTML({ id, summary: title, at }, lead + `<span class="visually-hidden">${label}</span>`);
+      }).join("") : empty(selected === "all" ? "没有重点回合" : `没有${kinds[selected].label}的回合`);
+      list.parentElement.scrollTop = 0;
     }
 
-    function openHighlights() {
+    async function openHighlights() {
+      const seq = ++request;
       selected = "all";
-      rows = collect(getEntries(), getPending());
-      render();
-      dialog.showModal();
+      filters.hidden = true;
+      list.innerHTML = empty("正在加载重点回合…");
+      if (!dialog.open) dialog.showModal();
+      try {
+        const entries = await getEntries();
+        if (seq !== request || !dialog.open) return;
+        rows = collect(entries, getPending());
+        const counts = { all: rows.length, pending: 0, failed: 0, delivered: 0 };
+        for (const { kind } of rows) counts[kind]++;
+        const options = Object.entries(kinds).map(([key, kind]) => ({
+          key, ...kind, count: counts[key], tone: counts[key] ? kind.tone : "",
+        }));
+        const { filterRailHTML, filterChipsHTML } = window.collieExt;
+        filters.innerHTML = filterRailHTML("highlights", filterChipsHTML("筛选重点回合", options, selected));
+        filters.hidden = false;
+        filterRail.mount();
+        renderRows();
+      } catch {
+        if (seq !== request || !dialog.open) return;
+        list.innerHTML = empty("重点回合加载失败") + '<button type="button" class="btn" data-highlight-retry>重试</button>';
+      }
     }
-    trigger.addEventListener("click", openHighlights);
+
     menuItem.addEventListener("click", openHighlights);
     dialog.addEventListener("click", (e) => {
       const button = e.target.closest("button");
-      if (button?.hasAttribute("data-highlight-close")) dialog.close();
-      if (button?.dataset.highlightKind) {
-        selected = button.dataset.highlightKind;
-        render();
-        filters.querySelector('[aria-pressed="true"]').focus();
+      if (button?.hasAttribute("data-highlight-retry")) { openHighlights(); return; }
+      if (button?.dataset.inboxSub) {
+        const current = filters.querySelector(".on");
+        current?.classList.remove("on");
+        current?.removeAttribute("aria-current");
+        selected = button.dataset.inboxSub;
+        button.classList.add("on");
+        button.setAttribute("aria-current", "true");
+        renderRows();
       }
-      if (button?.dataset.highlightEntry) {
+      if (button?.dataset.gotoPending) {
         dialog.close();
-        jump(button.dataset.highlightEntry);
+        jump(button.dataset.gotoPending);
       }
     });
-    dialog.addEventListener("close", () => {
-      const opener = trigger.getClientRects().length ? trigger : menuTrigger;
-      opener.focus({ preventScroll: true });
-    });
+    dialog.addEventListener("close", () => menuTrigger.focus({ preventScroll: true }));
   }
 
   window.colliePersonaHighlights = { mount };

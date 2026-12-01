@@ -2,17 +2,20 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { openChatSnapshot } from "./persona-top5-history.mjs";
 
 const { values } = parseArgs({
   options: {
     port: { type: "string", short: "p", default: "18803" },
     "hub-port": { type: "string", default: "18804" },
+    "history-file": { type: "string" },
+    "history-password-file": { type: "string" },
     help: { type: "boolean", short: "h" },
   },
 });
 
 if (values.help) {
-  console.log("Usage: node scripts/demo/persona-top5-server.mjs [--port 18803] [--hub-port 18804]");
+  console.log("Usage: node scripts/demo/persona-top5-server.mjs [--port 18803] [--hub-port 18804] [--history-file <file> --history-password-file <file>]");
   process.exit(0);
 }
 
@@ -37,17 +40,22 @@ const type = (path) => {
   return "text/javascript; charset=utf-8";
 };
 
+const historyFile = values["history-file"];
+const passwordFile = values["history-password-file"];
+if (Boolean(historyFile) !== Boolean(passwordFile)) throw new Error("Both snapshot files are required");
+const history = historyFile ? await openChatSnapshot(historyFile, passwordFile) : null;
+
 async function page(path, enabled, scenario) {
   const response = await fetch(hub + path);
   if (!response.ok) throw new Error(`Collie returned HTTP ${response.status}`);
   const html = await response.text();
   const marker = '<script src="/app.js"></script>';
   if (!html.includes(marker)) throw new Error("Collie script entry is missing");
-  const css = modules.map((name) => `<link rel="stylesheet" href="/persona-${name}.css">`).join("\n");
+  const css = modules.filter((name) => name !== "highlights").map((name) => `<link rel="stylesheet" href="/persona-${name}.css">`).join("\n");
   const badge = '<style>.persona-preview-badge{flex:none;text-align:right;color:var(--t-secondary);background:var(--bg);border-top:var(--bw) solid var(--line);padding:5px max(12px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom));font-size:var(--fs-small)}</style>';
   const available = ["acceptance", "dispatch", "prerequisite", "highlights", "approval"];
-  const activeScenario = available.includes(scenario) ? scenario : "";
-  const fixtures = `<script>window.__colliePersonaPreview={enabled:${enabled},scenario:${JSON.stringify(activeScenario)}}</script>
+  const activeScenario = history ? "highlights" : available.includes(scenario) ? scenario : "";
+  const fixtures = `<script>window.__colliePersonaPreview={enabled:${enabled},scenario:${JSON.stringify(activeScenario)},realHistory:${Boolean(history)}}</script>
 <script src="/__preview/fixtures.js"></script>
 <script src="/__preview/demo.js"></script>`;
   const scripts = modules.map((name) => `<script src="/persona-${name}.js"></script>`).join("\n");
@@ -59,6 +67,7 @@ createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const { pathname } = url;
     res.setHeader("Cache-Control", "no-store");
+    if (history && history.serve(req, res, url)) return;
     if (!["GET", "HEAD"].includes(req.method) || /^\/(?:api|wb-proxy|preview)(?:\/|$)/.test(pathname) || pathname === "/sw.js") {
       res.writeHead(404).end();
       return;

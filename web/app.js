@@ -1640,6 +1640,13 @@
     return added.length ? [...base, ...added] : base;
   }
   const pinDisplaySummary = (p) => (p.role === "user" && p.summary && !p.summary.startsWith("你：") ? "你：" + p.summary : p.summary || "");
+  function pendingRowHTML({ id, summary, at }, lead, action = "", rowClass = "") {
+    return `<div class="pending-item${rowClass ? " " + rowClass : ""}">
+      <button type="button" class="pending-jump" data-goto-pending="${esc(id)}" title="${esc(summary)}">
+        ${lead}<span class="pending-sum">${esc(summary)}</span><span class="pending-time">${esc(at ? sepTime(at) : "")}</span>
+      </button>${action}
+    </div>`;
+  }
   async function togglePin(id, forceVal) {
     if (!id) return;
     const cur = activePinned().some((p) => p.id === id);
@@ -1713,19 +1720,12 @@
       ]);
       if (listSig !== pendingListSig) {
         pendingListSig = listSig;
-        const pendRows = [...pend].reverse().map((p) => `<div class="pending-item">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(p.summary)}">
-            <span class="pending-dot"></span>${pinIds.has(p.id) ? `<span class="pending-both-pin" title="已钉住">${ICON_PIN}</span>` : ""}<span class="pending-sum">${esc(p.summary)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-x" data-dismiss="${esc(p.id)}" title="忽略" aria-label="忽略">${ICON_X}</button>
-        </div>`);
-        const pinRows = [...pinsOnly].reverse().map((p) => {
-          const ps = pinDisplaySummary(p);
-          return `<div class="pending-item is-pin">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(ps)}">
-            <span class="pending-pin-ico">${ICON_PIN}</span><span class="pending-sum">${esc(ps)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-x" data-unpin="${esc(p.id)}" title="取消钉住" aria-label="取消钉住">${ICON_X}</button>
-        </div>`;
-        });
+        const pendRows = [...pend].reverse().map((p) => pendingRowHTML(p,
+          `<span class="pending-dot"></span>${pinIds.has(p.id) ? `<span class="pending-both-pin" title="已钉住">${ICON_PIN}</span>` : ""}`,
+          `<button type="button" class="pending-x" data-dismiss="${esc(p.id)}" title="忽略" aria-label="忽略">${ICON_X}</button>`));
+        const pinRows = [...pinsOnly].reverse().map((p) => pendingRowHTML({ ...p, summary: pinDisplaySummary(p) },
+          `<span class="pending-pin-ico">${ICON_PIN}</span>`,
+          `<button type="button" class="pending-x" data-unpin="${esc(p.id)}" title="取消钉住" aria-label="取消钉住">${ICON_X}</button>`, "is-pin"));
         listEl.innerHTML = [...pendRows, ...pinRows].join("");
       }
       listEl.hidden = false;
@@ -1847,18 +1847,25 @@
     const sr = sc.getBoundingClientRect(), mr = m.getBoundingClientRect();
     return Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + (mr.top - sr.top) - Math.max(24, (sc.clientHeight - mr.height) / 2)));
   }
+  let revealedHighlight = "";
+  function superEntrySelector(id, includeEvents) {
+    const key = CSS.escape(id);
+    return includeEvents ? `:is(.msg, .event)[data-id="${key}"]` : `.msg[data-id="${key}"]`;
+  }
   async function jumpToEntry(id, includeEvents = false) {
     if (!id) return;
     const seq = ++jumpSeq;
     activeCollieRestore = null;
     pendingOpen = false;
     renderPendingBar();
-    const key = CSS.escape(id);
-    const sel = `#v-collie .msg[data-id="${key}"]`
-      + (includeEvents ? `, #v-collie .event[data-persona-event="${key}"]` : "");
+    const sel = "#super-thread " + superEntrySelector(id, includeEvents);
     // Folded into a run, or in the run open beside: show it there.
     const inRun = () => runs.folded.has(id) || (!!runOpen && runs.member.get(id) === runOpen.root);
     if (inRun()) { openRun(runs.member.get(id), id); return; }
+    if (includeEvents && revealedHighlight !== id) {
+      revealedHighlight = id;
+      if (!document.querySelector(sel) && chatEntries().some((entry) => entry.id === id)) renderSuper();
+    }
     let m = document.querySelector(sel);
     let guards = 0;
     while (!m && canLoadOlder() && guards++ < 40) {
@@ -1902,13 +1909,20 @@
   }
 
   if (window.__colliePersonaPreview?.feature("highlights")) {
+    const preview = window.__colliePersonaPreview;
+    let snapshotPending = [];
     window.colliePersonaHighlights?.mount({
-      host: $("#super-search-btn"), menu: $("#collie-menu"), menuTrigger: $('[data-menu="collie-menu"]'),
-      icon: ico, esc, jump: (id) => jumpToEntry(id, true), formatTime: hhmm,
-      getEntries: () => [...new Map([
-        ...(window.__colliePersonaPreview.earlier || []), ...chatEntries(),
-      ].map((entry) => [entry.id, entry])).values()],
-      getPending: activePending,
+      menu: $("#collie-menu"), menuTrigger: $('[data-menu="collie-menu"]'),
+      icon: ico, jump: (id) => jumpToEntry(id, true), pendingRowHTML, narrow,
+      getEntries: async () => {
+        if (!preview.realHistory) return [...new Map([
+          ...(preview.earlier || []), ...chatEntries(),
+        ].map((entry) => [entry.id, entry])).values()];
+        const { entries, pending } = await api("/__preview/history");
+        snapshotPending = pending;
+        return entries;
+      },
+      getPending: () => sup.hasPending ? activePending() : snapshotPending,
     });
   }
 
@@ -2977,7 +2991,7 @@
         const e = allEntries[ei];
         if (e.removed || e.receipt?.state === "removed") continue;
         if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") continue;
-        if (e.role === "event" && workerChatter(e)) continue;
+        if (e.role === "event" && e.id !== revealedHighlight && workerChatter(e)) continue;
         if (runs.folded.has(talkKey(e))) continue;
         // A quiet line with the time when the talk picks up again after a
         // while (or on a new day); hovering a message shows its exact time.
@@ -3031,7 +3045,7 @@
           const text = `<span>${esc(e.text)}${e.pane_id && pane ? " · 查看原会话 →" : ""}</span>`;
           const workerState = state ? `<span class="wstate">${state}</span>` : "";
           const highlightAnchor = e.id && window.__colliePersonaPreview?.feature("highlights")
-            ? ` data-persona-event="${esc(e.id)}"` : "";
+            ? ` data-id="${esc(e.id)}"` : "";
           const receipt = receiptHTML(e);
           if (receipt) {
             const topic = tag.startsWith("a ") ? `<${tag} class="event-link">${text}</a>` : text;
@@ -3069,10 +3083,10 @@
       window.collieRichText.replaceThread(box, html);
       for (const x of box.querySelectorAll(".ask[data-pane]")) if (had.has(x.dataset.pane)) x.classList.add("still");
       const flashing = flashEntry.until > Date.now() ? flashEntry.id : "";
-      for (const msg of box.querySelectorAll(".msg.flash")) {
+      for (const msg of box.querySelectorAll(":is(.msg, .event).flash")) {
         if (msg.dataset.id !== flashing) msg.classList.remove("flash");
       }
-      if (flashing) box.querySelector(`.msg[data-id="${CSS.escape(flashing)}"]`)?.classList.add("flash");
+      if (flashing) box.querySelector(superEntrySelector(flashing, true))?.classList.add("flash");
     } else if (!busyChanged && !crewChanged) {
       return;
     }

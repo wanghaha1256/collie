@@ -4,6 +4,7 @@
 (() => {
   "use strict";
   window.__collieDemo = true;
+  const realHistory = window.__colliePersonaPreview?.realHistory;
   const now = Date.now();
   const ago = (min) => new Date(now - min * 60000).toISOString();
   const later = (min) => new Date(Date.now() + min * 60000).toISOString();
@@ -126,7 +127,7 @@
   const shells = [
     { pane_id: "w7:p1", workspace_id: "w7", workspace_label: "logs", name: "logs", kind: "", status: "shell", cwd: "/home/alex/code/shop-api", title: "", is_agent: false, machine: "" },
   ];
-  const state = () => ({ ok: true, agents, shells, machines });
+  const state = () => realHistory ? { ok: true, agents: [], shells: [], machines: [] } : { ok: true, agents, shells, machines };
   const marks = {};
 
   const workers = [
@@ -151,7 +152,7 @@
     { id: "e80", role: "user", thread: "chat:main", text: "明天早上提醒我看一下 v1.4 的发布清单。", at: ago(60 * 18) },
     { id: "e81", role: "collie", thread: "chat:main", text: "好，明早 09:00 提醒你。", at: ago(60 * 18) },
   ];
-  window.__colliePersonaPreview?.addHistory(earlierEntries);
+  if (!realHistory) window.__colliePersonaPreview?.addHistory(earlierEntries);
   const entries = [
     entry("user", "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。\n\n附件：\n/home/alex/.collie/uploads/20261119/a1b2c3-ci-failure.png\n/home/alex/.collie/uploads/20261119/d4e5f6-query-plan.png", { at: ago(15) }),
     entry("collie", "好，分两路并行：\n\n- **fix-flaky-test**（Codex · devbox）查 `TestOrdersPagination` 为什么偶发失败\n- **release-notes**（Claude · macbook）按 v1.3 以来的提交写发布说明\n\n有结果我再告诉你。", { at: ago(14.5) }),
@@ -220,6 +221,21 @@
     entries, read: readPosition(), pending: computePending(), pinned: computePinned(), workers, queued: 0, queued_router: 0, paused: false, earlier: true, worker_title: settings.settings.worker_title, workbench: true,
     follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
   });
+  let snapshotRequest, previewRead;
+  function readSnapshot() {
+    snapshotRequest ||= realFetch("/__preview/chat").then((response) => {
+      if (!response.ok) throw new Error("主聊天历史读取失败");
+      return response.json();
+    }).catch((error) => {
+      snapshotRequest = null;
+      throw error;
+    });
+    return snapshotRequest;
+  }
+  async function realSup() {
+    const snapshot = await readSnapshot();
+    return { ...snapshot, read: previewRead || snapshot.read, router: { status: "asleep" }, workers: [], queued: 0 };
+  }
   let routerStatus = "idle";
 
   // Conversations, by pane. Tool steps read as one quiet line in the app.
@@ -438,16 +454,24 @@
     constructor(url) {
       this.url = String(url); this.readyState = 0; this.ls = {}; this.onopen = null; this.onerror = null; this.onmessage = null;
       streams.add(this);
-      setTimeout(() => { if (this.readyState === 2) return; this.readyState = 1; this.onopen?.({}); this.prime(); }, 30);
+      setTimeout(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 1;
+        this.onopen?.({});
+        this.prime().catch((error) => {
+          this.close();
+          this.onerror?.(error);
+        });
+      }, 30);
     }
     addEventListener(t, f) { (this.ls[t] ||= []).push(f); }
     removeEventListener(t, f) { this.ls[t] = (this.ls[t] || []).filter((x) => x !== f); }
     close() { this.readyState = 2; streams.delete(this); }
     emit(t, data) { if (this.readyState !== 1) return; const e = { type: t, data: JSON.stringify(data) }; (this.ls[t] || []).forEach((f) => f(e)); }
     get path() { return new URL(this.url, location.href).pathname.replace(/^.*?\/api\//, "/api/"); }
-    prime() {
+    async prime() {
       const p = this.path, m = /^\/api\/(panes|external)\/([^/]+)\/(chat|stream)$/.exec(p);
-      if (p === "/api/events") { this.emit("state", state()); this.emit("super", sup()); return; }
+      if (p === "/api/events") { this.emit("state", state()); this.emit("super", realHistory ? await realSup() : sup()); return; }
       if (!m) return;
       const id = decodeURIComponent(m[2]);
       if (m[1] === "external") { this.emit("patch", { base: 0, from: 0, msgs: extChats[id] || [] }); return; }
@@ -465,7 +489,7 @@
   };
   const pushAll = () => {
     for (const s of streams) {
-      if (s.path === "/api/events") { s.emit("state", state()); s.emit("super", sup()); }
+      if (s.path === "/api/events" && !realHistory) { s.emit("state", state()); s.emit("super", sup()); }
       const m = /^\/api\/panes\/([^/]+)\/chat$/.exec(s.path);
       if (m) { const id = decodeURIComponent(m[1]); s.emit("patch", { base: 0, from: 0, msgs: chats[id] || [] }); s.emit("live", liveOf(id)); }
     }
@@ -826,6 +850,19 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     let m;
     if (p === "/api/session") return json({ ok: true });
     if (p === "/api/state") return json(state());
+    if (realHistory && (p === "/api/super" || p.startsWith("/api/super/"))) {
+      if (p === "/api/super") return json(await realSup());
+      if (p === "/api/super/earlier" || p === "/api/super/search") {
+        return realFetch(p.replace("/api/super", "/__preview/chat") + u.search, { signal: init.signal });
+      }
+      if (p === "/api/super/read") {
+        const { read } = await readSnapshot();
+        if (method === "POST" && body.id === read.latest) previewRead = { id: read.latest, latest: read.latest, first_unread: "", unread: 0 };
+        return json(previewRead || read);
+      }
+      if (p === "/api/super/seen") return json({ ok: true });
+      if (method !== "GET") return json({ error: "主聊天历史为只读" }, 409);
+    }
     if (p === "/api/super") return json(sup());
     if (p === "/api/super/settings") {
       if (method === "POST" && body.settings) { settings.settings = body.settings; pushAll(); }
@@ -1340,6 +1377,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
 
   // A demo has nothing to notify about: never ask for the permission.
   try { if (window.Notification) Object.defineProperty(Notification, "permission", { get: () => "denied" }); Notification.requestPermission = async () => "denied"; } catch {}
+  if (realHistory) addEventListener("DOMContentLoaded", () => {
+    const composer = document.querySelector("#super-composer .cbox");
+    composer.inert = true;
+    composer.title = "主聊天历史为只读";
+  });
 
   // ───────────────────────────── a quiet badge: this is a demo
   if (!/[?&]clean\b/.test(location.search)) {
@@ -1352,7 +1394,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         other.searchParams.set("variant", preview.enabled ? "baseline" : "draft");
         b.href = other.href;
         b.className = "persona-preview-badge";
-        b.textContent = preview.enabled ? "模拟数据 · 查看现有界面" : "模拟数据 · 查看草稿";
+        const source = realHistory ? "真实主聊天 · 只读" : "模拟数据";
+        b.textContent = `${source} · ${preview.enabled ? "查看现有界面" : "查看草稿"}`;
         document.querySelector(".main").append(b);
       } else {
         document.body.append(b);
