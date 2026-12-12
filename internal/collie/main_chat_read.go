@@ -108,7 +108,8 @@ func (sp *Super) advanceMainChatReadLocked(id string) error {
 
 func (s *Server) superRead(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID string `json:"id"`
+		ID      string `json:"id"`
+		EntryID string `json:"entry_id"`
 	}
 	if r.Method == http.MethodPost && !decode(w, r, &body) {
 		return
@@ -117,6 +118,9 @@ func (s *Server) superRead(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Lock()
 	var err error
 	if r.Method == http.MethodPost {
+		if body.ID == "" {
+			body.ID = body.EntryID
+		}
 		err = sp.advanceMainChatReadLocked(body.ID)
 	}
 	view := sp.mainRead

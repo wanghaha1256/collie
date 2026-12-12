@@ -201,6 +201,9 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	topicColors := sp.persistedTopicColorsForEntriesLocked(es)
 	sp.mu.Unlock()
 	resp := map[string]any{"entries": es, "more": more, "newer": newer, "before": first, "after": last}
+	if mobileChatRequest(r) {
+		resp["entries"] = sp.mobileEntries(es)
+	}
 	if len(topicColors) > 0 {
 		resp["topic_colors"] = topicColors
 	}

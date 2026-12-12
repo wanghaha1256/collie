@@ -223,6 +223,7 @@ func TestCheckedLaunchRoutesToTargetNode(t *testing.T) {
 }
 
 func TestSpawnCreatesMissingDir(t *testing.T) {
+	stubHubAgent(t, "claude")
 	f := newFakeHerdr(t)
 	sp := newRouterTestSuper(t, f)
 	w, started, err := sp.Spawn(SpawnSpec{Kind: "claude", Cwd: "/Users/collie-nobody/nope", Task: "x", Name: "lost", Alias: new(string)})

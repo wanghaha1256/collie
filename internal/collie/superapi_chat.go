@@ -18,26 +18,36 @@ import (
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text      string       `json:"text"`
-		ClientID  string       `json:"client_id"`
-		TabID     string       `json:"tab_id"`    // browser tab/client scope for typing/upload heartbeat
-		Uploading bool         `json:"uploading"` // sender tab still has another attachment uploading
-		Machine   string       `json:"machine"`   // where to dispatch this time, "" = the default
-		Kind      string       `json:"kind"`
-		Model     string       `json:"model"`
-		Effort    string       `json:"effort"`
-		Alias     *string      `json:"alias"` // absent: the default; "": none
-		Re        string       `json:"re"`    // a message of Collie's (or the human's own) this answers
-		Topic     string       `json:"topic"` // explicit topic from selected swatch or topic reader
-		Answer    bool         `json:"answer"`
-		Pick      bool         `json:"pick"` // option-button pick: dispatch immediately without coalescing delay
-		Mentions  []mentionRef `json:"mentions"`
+		Text        string       `json:"text"`
+		ClientMsgID string       `json:"client_msg_id"`
+		ClientID    string       `json:"client_id"`
+		TabID       string       `json:"tab_id"`    // browser tab/client scope for typing/upload heartbeat
+		Uploading   bool         `json:"uploading"` // sender tab still has another attachment uploading
+		Machine     string       `json:"machine"`   // where to dispatch this time, "" = the default
+		Kind        string       `json:"kind"`
+		Model       string       `json:"model"`
+		Effort      string       `json:"effort"`
+		Alias       *string      `json:"alias"` // absent: the default; "": none
+		Re          string       `json:"re"`    // a message of Collie's (or the human's own) this answers
+		Topic       string       `json:"topic"` // explicit topic from selected swatch or topic reader
+		Answer      bool         `json:"answer"`
+		Pick        bool         `json:"pick"` // option-button pick: dispatch immediately without coalescing delay
+		Mentions    []mentionRef `json:"mentions"`
 	}
 	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
 		if strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, 400, map[string]any{"error": "empty message"})
 		}
 		return
+	}
+	if body.ClientID == "" && body.ClientMsgID != "" {
+		body.ClientID = strings.TrimSpace(body.ClientMsgID)
+		if body.Re != "" && !body.Pick {
+			s.sup.mu.Lock()
+			e, _ := s.sup.entryLocked(body.Re)
+			body.Answer = e != nil && isDecision(e) && e.Tone != "leader-decision"
+			s.sup.mu.Unlock()
+		}
 	}
 	if s.leaderDecisionSay(w, r, body.Re, body.Text, clip(body.ClientID, 80)) {
 		return
@@ -207,6 +217,13 @@ func (sp *Super) sayWithOptionsLocked(text, reID, topic, note, clientID string, 
 	t.PromptNote = strings.TrimSpace(note)
 	t.Immediate = immediate
 	e.ClientID = clientID
+	// The Plus card already renders a selected option in place. Keep the
+	// upstream quote and trigger for the web timeline and durable retries.
+	if immediate && re != nil {
+		if prompt, _ := sp.entryLocked(re.Entry); prompt != nil && len(prompt.Options) > 0 {
+			e.SilentPick = true
+		}
+	}
 	trackReceipt(e, t, routerName, sp.routerOnLocked())
 	if settlement.changes != nil {
 		if err := sp.commitTriggerWithAutoPickLocked(t, th, e, nil, settlement.changes); err != nil {

@@ -20,6 +20,7 @@ import (
 )
 
 type Server struct {
+	mobileRelay   *mobileRelay
 	seen          seenPanes // panes you have opened here since they finished
 	herdr         *Herdr
 	token         string
@@ -109,6 +110,7 @@ func (s *Server) Routes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	mux.Handle("GET /api/file", s.auth(s.routed(s.routeFile)))
 	s.superRoutes(mux)
+	s.mobileRoutes(mux)
 	s.extRoutes(mux)
 	s.wbRoutes(mux)
 	s.kbRoutes(mux)
@@ -151,6 +153,8 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle(paneSubmitRoute, s.wrapLeaderInput(wrap, s.submitPane))
 	mux.Handle("POST /api/panes/{id}/text", s.wrapLeaderInput(wrap, s.sendText))
 	mux.Handle("POST /api/panes/{id}/keys", s.wrapLeaderInput(wrap, s.sendKeys))
+	mux.Handle("GET /api/mobile/panes/{id}/snapshot", wrap(s.mobilePaneSnapshot))
+	mux.Handle("POST /api/mobile/panes/{id}/answer", s.wrapLeaderInput(wrap, s.mobilePaneAnswer))
 	mux.Handle("POST /api/panes/{id}/resize", wrap(s.resizePane))
 	mux.Handle("POST /api/panes/{id}/model", wrap(s.switchModel))
 	mux.Handle("POST /api/panes/{id}/close", wrap(s.closePane))
@@ -174,6 +178,7 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("POST /api/seen", wrap(s.seenPane))
 	mux.Handle("GET /api/external", wrap(s.listExternal))
 	mux.Handle("GET /api/external/{id}/chat", wrap(s.streamExternal))
+	mux.Handle("GET /api/external/{id}/snapshot", wrap(s.mobileExternalSnapshot))
 	mux.Handle("GET /api/external/{id}/earlier", wrap(s.externalEarlier))
 	mux.Handle("POST /api/external/{id}/takeover", wrap(s.takeOverExternal))
 	mux.Handle("POST /api/handover/external/{id}/stop", wrap(s.handoverExternalStop))

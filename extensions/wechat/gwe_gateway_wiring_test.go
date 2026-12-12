@@ -76,6 +76,12 @@ func TestGweFailedResumeCheckpointRetriesSameGeneration(t *testing.T) {
 // from: gateway/tests/results/gateway-wiring.test.ts: an inbox checkpoint failure does not release result resumes before admission
 func TestGweInboxFailureDoesNotReleaseResumes(t *testing.T) {
 	h := newHarness(t, harnessOptions{})
+	// pollOnce(false) admits asynchronously. Halt alone leaves the last
+	// inbox checkpoint racing TempDir removal. Join after cancellation.
+	t.Cleanup(func() {
+		h.gateway.Stop()
+		rtcRunnerIdle(t, h.loop, h.gateway.runner)
+	})
 	gwePollOne(h, testChat, "inbox-admission", nowMs())
 	var before ChatContextWindow
 	h.do(func() { before = h.state.ContextWindows[testChat] })

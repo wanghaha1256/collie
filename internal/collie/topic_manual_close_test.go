@@ -8,6 +8,8 @@ import (
 func manualCloseTestSuper(t *testing.T) *Super {
 	t.Helper()
 	sp := newRouterTestSuper(t, newFakeHerdr(t))
+	// A due timer can start an asynchronous Router launch that writes help files.
+	t.Cleanup(func() { waitRouterLaunch(t, sp) })
 	sp.st.Workers = map[string]*Worker{}
 	sp.st.Entries = nil
 	sp.st.Timers = nil

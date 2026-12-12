@@ -357,6 +357,9 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 				summarized = s.workerSummaries(view.Workers)
 			}
 			payload = view.wireView(wantSummary, summarized)
+			if mobileChatRequest(r) {
+				payload = s.sup.mobileView(view)
+			}
 		}
 		if _, err := sse.sendChangedJSON("super", payload, &lastSuper); err != nil {
 			return err

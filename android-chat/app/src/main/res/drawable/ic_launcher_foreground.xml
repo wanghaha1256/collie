@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft warm oat-taupe ambient lift shadow (crisp 48dp separation with zero outlines) -->
+    <group android:translateY="1.7">
+        <path
+            android:fillColor="#FFAD9D86"
+            android:fillAlpha="0.45"
+            android:pathData="M30.2,62.4 C30.4,52.0 33.4,43.0 39.2,37.4 C39.4,32.6 41.2,28.4 44.4,26.3 C45.7,25.5 47.4,25.8 48.5,27.0 L54.0,32.4 C58.2,34.4 60.8,37.8 63.4,40.4 C66.4,42.8 71.0,44.0 76.6,44.7 C79.2,45.0 80.7,46.6 80.4,48.8 C80.1,51.0 78.2,52.8 75.0,53.4 C70.8,54.2 66.2,54.0 62.2,55.8 C59.8,56.9 58.6,58.8 58.4,61.0 C60.8,63.8 62.6,67.2 63.2,71.0 C63.5,72.9 62.5,74.5 60.8,75.4 C56.8,77.6 52.0,79.2 46.8,79.6 C45.2,79.7 44.2,78.6 43.2,77.8 C41.8,78.8 39.8,79.2 37.8,78.6 C33.8,77.4 30.8,74.8 29.4,71.8 C28.6,70.1 29.0,68.2 30.2,66.6 Z" />
+    </group>
+
+    <!-- Back (far) ear -->
+    <path
+        android:fillColor="#FF694B37"
+        android:pathData="M48.8,36.0 L53.4,28.5 C54.1,27.4 55.7,27.6 56.1,28.8 L58.4,36.8 Z" />
+
+    <!-- Lineless Collie silhouette base (warm cream muzzle, lower cheek & feathered chest ruff) -->
+    <path
+        android:pathData="M30.2,62.4 C30.4,52.0 33.4,43.0 39.2,37.4 C39.4,32.6 41.2,28.4 44.4,26.3 C45.7,25.5 47.4,25.8 48.5,27.0 L54.0,32.4 C58.2,34.4 60.8,37.8 63.4,40.4 C66.4,42.8 71.0,44.0 76.6,44.7 C79.2,45.0 80.7,46.6 80.4,48.8 C80.1,51.0 78.2,52.8 75.0,53.4 C70.8,54.2 66.2,54.0 62.2,55.8 C59.8,56.9 58.6,58.8 58.4,61.0 C60.8,63.8 62.6,67.2 63.2,71.0 C63.5,72.9 62.5,74.5 60.8,75.4 C56.8,77.6 52.0,79.2 46.8,79.6 C45.2,79.7 44.2,78.6 43.2,77.8 C41.8,78.8 39.8,79.2 37.8,78.6 C33.8,77.4 30.8,74.8 29.4,71.8 C28.6,70.1 29.0,68.2 30.2,66.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="30"
+                android:startY="54"
+                android:endX="64"
+                android:endY="81">
+                <item android:offset="0.0" android:color="#FFFFFFFF" />
+                <item android:offset="0.72" android:color="#FFFCF9F3" />
+                <item android:offset="1.0" android:color="#FFF0E9DC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Sculptural chest ruff feather shadow -->
+    <path
+        android:fillColor="#FFE3D9C8"
+        android:fillAlpha="0.85"
+        android:pathData="M44.2,70.8 C45.8,73.4 46.4,76.0 46.2,78.8 C49.6,78.6 53.0,77.8 56.2,76.5 C55.6,73.8 54.0,71.4 51.6,69.8 C49.2,70.5 46.6,70.8 44.2,70.8 Z" />
+
+    <!-- Matte walnut-mocha Border Collie coat (nape, crown, semi-prick ear & eye mask) -->
+    <path
+        android:pathData="M29.6,61.6 C29.8,51.0 33.0,42.4 38.8,37.0 C39.0,32.0 40.9,28.0 44.2,26.0 C45.6,25.2 47.4,25.5 48.6,26.8 L54.4,32.5 C55.1,33.2 54.6,34.2 53.6,34.3 C57.8,35.2 60.8,38.0 63.4,40.5 C64.6,41.7 65.1,42.8 64.9,44.2 C64.4,47.2 61.2,49.8 56.8,50.0 C51.2,50.2 46.2,52.2 42.2,57.4 C40.8,59.2 40.2,61.0 40.4,62.6 C36.0,62.8 32.2,62.4 29.6,61.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="30"
+                android:startY="26"
+                android:endX="62"
+                android:endY="62">
+                <item android:offset="0.0" android:color="#FF916E56" />
+                <item android:offset="0.55" android:color="#FF75543E" />
+                <item android:offset="1.0" android:color="#FF5C3F2D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Semi-prick folded ear highlight facet & warm cocoa crease -->
+    <path
+        android:fillColor="#FFAA886E"
+        android:pathData="M44.6,26.7 C45.6,26.0 47.0,26.2 48.0,27.2 L53.2,32.4 C50.0,32.2 47.2,30.2 44.6,26.7 Z" />
+    <path
+        android:fillColor="#FF503625"
+        android:fillAlpha="0.52"
+        android:pathData="M43.8,31.2 C46.5,31.6 49.4,32.6 52.0,34.0 C49.6,33.8 46.6,33.2 43.8,31.2 Z" />
+
+    <!-- Muted dusty terracotta leather collar band -->
+    <path
+        android:pathData="M29.4,59.8 C36.4,64.8 47.4,66.6 59.4,63.2 C60.5,62.9 61.6,63.5 61.9,64.6 L62.6,67.6 C62.9,68.7 62.2,69.8 61.0,70.1 C47.8,73.6 35.8,71.6 28.6,66.2 C27.8,65.6 27.6,64.5 27.9,63.5 L28.6,60.7 C28.8,60.0 29.0,59.6 29.4,59.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="29"
+                android:startY="59"
+                android:endX="63"
+                android:endY="70">
+                <item android:offset="0.0" android:color="#FFC97862" />
+                <item android:offset="0.52" android:color="#FFB05F4A" />
+                <item android:offset="1.0" android:color="#FF8F4836" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Collar upper rim soft leather sheen -->
+    <path
+        android:fillColor="#FFEAB9A8"
+        android:fillAlpha="0.58"
+        android:pathData="M30.1,60.8 C36.8,65.5 47.4,67.2 59.2,64.0 C59.7,63.9 60.1,64.3 60.0,64.8 C47.6,68.2 36.6,66.5 29.7,61.7 Z" />
+
+    <!-- Sculpted warm roasted-cocoa canine nose & glint (zero black) -->
+    <path
+        android:fillColor="#FF583A28"
+        android:pathData="M76.2,44.6 C79.0,44.9 80.8,46.6 80.5,48.8 C80.2,50.3 78.7,51.0 77.2,50.5 C75.7,50.0 75.0,48.6 75.2,46.9 C75.3,45.7 75.6,44.9 76.2,44.6 Z" />
+    <path
+        android:fillColor="#FFF3E5D8"
+        android:fillAlpha="0.58"
+        android:pathData="M78.4,45.88 A0.72,0.72 0 1,0 78.4,47.32 A0.72,0.72 0 1,0 78.4,45.88 Z" />
+
+    <!-- Calm alert Border Collie eye -->
+    <path
+        android:fillColor="#FFFDFBF6"
+        android:pathData="M56.6,42.55 A1.65,1.65 0 1,0 56.6,45.85 A1.65,1.65 0 1,0 56.6,42.55 Z" />
+</vector>

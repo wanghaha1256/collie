@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -63,6 +64,13 @@ func TestAgyPaneRestartDropsOldConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", filepath.Dir(ps)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// On Darwin the first execution of a new script includes OS checks.
+	// Verify the fake process clock before the timed transcript lookup.
+	if runtime.GOOS == "darwin" {
+		if start := agyProcessStart(t.Context(), 101); !start.Equal(now.Add(-time.Hour)) {
+			t.Fatalf("fixture process start = %v, want %v", start, now.Add(-time.Hour))
+		}
+	}
 	// The herdr agent identity is unchanged when the CLI is restarted in the
 	// same shell. Only the foreground process information shows the restart.
 	f := newFakeHerdr(t)

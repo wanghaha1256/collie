@@ -178,18 +178,12 @@ func TestWorkerGCFailsafeKeepsPaneWhenTailReadFails(t *testing.T) {
 	sp.st.Workers["w-safe"].CreatedAt = now.Add(-150 * time.Minute)
 	sp.mu.Unlock()
 
-	// The first pane.read (the stop-view probe) succeeds; the second one
-	// (the tail capture) fails, so the pane must stay open.
-	entered := make(chan struct{}, 8)
+	// Fail the tail source itself. Scheduling a goroutine after the first
+	// read races the next request, and can leave both reads successful.
+	// The stop-view detection read must still succeed.
 	fh.mu.Lock()
-	fh.readEntered = entered
+	fh.recentUnwrappedError = errHangUp
 	fh.mu.Unlock()
-	go func() {
-		<-entered
-		fh.mu.Lock()
-		fh.readError = errHangUp
-		fh.mu.Unlock()
-	}()
 
 	if n := sp.runWorkerGC(context.Background(), nil, nil, now, workerGCOpts{reason: "idle"}); n != 0 {
 		t.Fatal("failed tail capture must abort hibernation")

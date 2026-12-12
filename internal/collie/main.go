@@ -76,6 +76,7 @@ func serve() {
 	token := flag.String("token", os.Getenv("COLLIE_TOKEN"), "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	wbDomain := flag.String("wb-domain", os.Getenv("COLLIE_WB_DOMAIN"), "workbench modules kept by the hub open at <proxy host>.<this domain>, e.g. wb.example.com (same site as Collie; default: off)")
+	relayURL := flag.String("relay-url", os.Getenv("COLLIE_RELAY_URL"), "optional HTTPS jumpbox URL (requires COLLIE_RELAY_SECRET)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, serveUsageHeader)
 		fmt.Fprintf(os.Stderr, "collie say <<'EOF'\nYour message\nEOF\n\n%s\n\n", cliTextUsage)
@@ -101,6 +102,13 @@ func serve() {
 	host = strings.TrimSuffix(host, ".local")
 	srv := &Server{herdr: newHerdr(*sock, host, home), token: *token, home: home, web: web.FS}
 	defer srv.previews.close()
+	secret := os.Getenv("COLLIE_RELAY_SECRET")
+	relay, relayErr := parseMobileRelay(*relayURL, secret)
+	if relayErr != nil {
+		log.Fatal(relayErr)
+	}
+	srv.mobileRelay = relay
+	os.Unsetenv("COLLIE_RELAY_SECRET")
 	srv.herdr.logged = srv.promptLogged
 	if *publicURL != "" {
 		srv.publicURLs = strings.Split(*publicURL, ",")
@@ -160,6 +168,9 @@ func serve() {
 		defer cancel()
 		hs.Shutdown(sc)
 	}()
+	if relay != nil {
+		go relay.run(ctx, secret, hs.Handler)
+	}
 	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
 		srv.previews.close()
 		log.Fatal(err)

@@ -33,6 +33,7 @@ type Entry struct {
 	Ask        *DialogAsk `json:"ask,omitempty"`
 	TriggerID  string     `json:"trigger_id,omitempty"`
 	ClientID   string     `json:"client_id,omitempty"`
+	SilentPick bool       `json:"plus_silent_pick,omitempty"`
 	SilentAck  bool       `json:"silent_ack,omitempty"`
 	ClearedAck string     `json:"cleared_ack,omitempty"` // message whose quiet marker this reply removes
 	// StashedWith is the human message this background entry was delivered with.
