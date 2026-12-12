@@ -97,6 +97,7 @@ func (s *Server) Routes() http.Handler {
 	api("GET /api/events", s.streamState)
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	s.superRoutes(mux)
+	s.mobileRoutes(mux)
 	s.hubRoutes(mux)
 	return securityHeaders(cors(mux))
 }
@@ -117,6 +118,8 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("GET /api/panes/{id}/ask", wrap(s.paneAsk))
 	mux.Handle("POST /api/panes/{id}/text", wrap(s.sendText))
 	mux.Handle("POST /api/panes/{id}/keys", wrap(s.sendKeys))
+	mux.Handle("GET /api/mobile/panes/{id}/snapshot", wrap(s.mobilePaneSnapshot))
+	mux.Handle("POST /api/mobile/panes/{id}/answer", wrap(s.mobilePaneAnswer))
 	mux.Handle("POST /api/workspaces/{id}/close", wrap(s.closeWorkspace))
 	mux.Handle("POST /api/uploads", wrap(s.upload))
 	mux.Handle("GET /api/titles", wrap(s.getTitles))

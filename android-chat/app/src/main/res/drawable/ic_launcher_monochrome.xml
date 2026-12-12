@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Far ear -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.75"
+        android:pathData="M48.8,36.0 L53.4,28.5 C54.1,27.4 55.7,27.6 56.1,28.8 L58.4,36.8 Z" />
+
+    <!-- Head, ear & muzzle with negative-space eye cutout -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M29.8,57.8 C30.2,48.6 33.2,41.2 38.8,36.8 C39.0,32.0 40.9,28.0 44.2,26.0 C45.6,25.2 47.4,25.5 48.6,26.8 L54.4,32.5 C58.2,34.4 60.8,37.8 63.4,40.4 C66.4,42.8 71.0,44.0 76.6,44.7 C79.2,45.0 80.7,46.6 80.4,48.8 C80.1,51.0 78.2,52.8 75.0,53.4 C70.8,54.2 66.2,54.0 62.2,55.8 C59.8,56.9 58.6,58.8 58.4,61.0 C47.0,64.2 36.4,62.4 29.8,57.8 Z M56.6,42.2 A2.0,2.0 0 1,0 56.6,46.2 A2.0,2.0 0 1,0 56.6,42.2 Z" />
+
+    <!-- Feathered chest ruff below negative-space collar band -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M29.4,68.6 C36.4,73.4 47.8,75.2 61.0,72.1 C62.2,71.8 63.2,72.5 62.9,73.7 C62.5,74.6 61.8,75.1 60.8,75.4 C56.8,77.6 52.0,79.2 46.8,79.6 C45.2,79.7 44.2,78.6 43.2,77.8 C41.8,78.8 39.8,79.2 37.8,78.6 C33.8,77.4 30.8,74.8 29.4,71.8 C28.8,70.6 28.8,69.5 29.4,68.6 Z" />
+</vector>
