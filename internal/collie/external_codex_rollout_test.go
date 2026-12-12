@@ -2,6 +2,7 @@ package collie
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -70,6 +71,14 @@ printf '%s\n' f1 aw 'n/tmp/\xe9\xa1\xb9\xe7\x9b\xae/rollout.jsonl'
 `
 	if err := os.WriteFile(filepath.Join(dir, "lsof"), []byte(fakeLsof), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	// On macOS first execution of a newly created file can take more
+	// than the real command's 1s budget. Validate the fixture before timing
+	// the production call, without changing its deadline or retrying it.
+	if runtime.GOOS == "darwin" {
+		if err := exec.CommandContext(t.Context(), filepath.Join(dir, "lsof"), "-nP", "-p", "4321", "-Ffan").Run(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	want := []string{"/tmp/项目/rollout.jsonl"}
 	if got := lsofWritableSessionFiles(4321); !slices.Equal(got, want) {

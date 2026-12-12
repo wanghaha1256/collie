@@ -8,6 +8,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.*
 import org.junit.runner.RunWith
 import java.net.URL
+import java.io.File
+import android.graphics.Bitmap
 
 @RunWith(AndroidJUnit4::class)
 class PlusHubDeviceTest {
@@ -20,6 +22,13 @@ class PlusHubDeviceTest {
         val code = URL("$base/fixture/pair").readText()
         runBlocking { repo.pairAndConnect(base, "", code, false, "plus-emulator", false).getOrThrow() }
         val paired = repo.prefs.load()
+        fun capture(name: String) {
+            compose.waitForIdle()
+            val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()!!
+            File(compose.activity.getExternalFilesDir(null), "$name.png").outputStream().use {
+                check(screen.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        }
         fun visible(text: String) {
             compose.waitUntil(25000) {
                 val matches = compose.onAllNodesWithText(text)
@@ -37,12 +46,14 @@ class PlusHubDeviceTest {
             val back = compose.onAllNodesWithText("回到底部", substring=true)
             if (back.fetchSemanticsNodes().isNotEmpty()) back.onFirst().performClick()
             visible("Hub $text")
+            capture(text)
             compose.waitUntil(10000) { repo.cacheDb.listOutbox().isEmpty() }
         }
         visible("Plus ready")
         send("One")
         URL("$base/fixture/cut").readText()
         visible("Offline receipt")
+        capture("Reconnect")
         send("Two")
         Assert.assertTrue(repo.prefs.load().token == paired.token)
         val cached = repo.cacheDb.queryEntriesForThread("chat:main")
