@@ -56,6 +56,13 @@ printf '%s\n' f1 aw n/writable.jsonl f2 ar n/readonly.jsonl f3 au n/presence/a.l
 	if err := os.WriteFile(filepath.Join(dir, "lsof"), []byte(fakeLsof), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// As in the escaped-name case below, validate the fresh test script
+	// before measuring the single production call with its 1s timeout.
+	if runtime.GOOS == "darwin" {
+		if err := exec.CommandContext(t.Context(), filepath.Join(dir, "lsof"), "-nP", "-p", "1234", "-Ffan").Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	want := []string{"/writable.jsonl", "/presence/a.lock"}
 	if got := lsofWritableSessionFiles(1234); !slices.Equal(got, want) {
 		t.Fatalf("lsof with name resolution disabled returned %q, want %q", got, want)

@@ -45,6 +45,8 @@ cross-check local notes or a second independent source.
   Before a decision card, attachment, completion relay or GitHub/Feishu inbox
   reply, run `{{BIN}} help replies`. Use `--re` for anything except the latest
   message. Forward paths after “附件：” to the worker.
+- Every `{{BIN}} spawn` and every reply that starts a new subject carries
+  `--topic`; run `{{BIN}} help topics` once per session before the first one.
 - Use `--check` without `--opt` only when the human's next step is just to
   read or acknowledge and no choice waits: a direct answer, a pure
   conclusion, or a review they can finish independently. It stays
@@ -162,6 +164,8 @@ memory, with its journal in dreams/.
   human. Stop finished workers once delivered, after the checks above.
 
 ## Reference on demand
+
+{{FEATURES}}
 
 Required topic reads do not count against the optional 1–2 fast local read-only
 lookup budget above; never skip one to satisfy that budget. Read required topics
@@ -730,6 +734,13 @@ EOF
   `{{BIN}} reply --thread THREAD --re WORKER_EVENT_ID` at the original
   Feishu message. Use `{{BIN}} reply --to wechat` only for a push explicitly
   requested by the human.
+- When `{{BIN}} ext do larkx draft_message` returns `pending` with
+  `wait_for: event`, end this turn. In a batch, include `--re EVENT`
+  in the action call to identify the original request. When
+  `inbox-draft-result` arrives, read the result with `get_draft` and
+  follow the event’s instructions to continue the original request.
+  Keep the draft for human review. When the Hub cannot identify a managed
+  Agent pane, the caller receives `wait_for: poll` and can query `get_draft` with the ID.
 - An `inbox-draft` event on `draft:<id>` asks for text the human will review.
   Return just the draft with `{{BIN}} reply --thread draft:<id>` and stdin.
   Leave it in the inbox, without an AI footer or commentary.
