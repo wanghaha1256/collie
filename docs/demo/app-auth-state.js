@@ -1,0 +1,394 @@
+collieApp.register(function* (shared) {
+  "use strict";
+  yield {
+    get showLogin() { return showLogin; },
+    get setLoginError() { return setLoginError; },
+    get login() { return login; },
+    get pair() { return pair; },
+    get initialPaneState() { return initialPaneState; },
+    get state() { return state; }, set state(value) { state = value; },
+    get localState() { return localState; }, set localState(value) { localState = value; },
+    get setLocalState() { return setLocalState; },
+    get loadHubs() { return loadHubs; },
+    get superRead() { return superRead; },
+    get readPlacement() { return readPlacement; }, set readPlacement(value) { readPlacement = value; },
+    get readOpenPending() { return readOpenPending; }, set readOpenPending(value) { readOpenPending = value; },
+    get readSending() { return readSending; }, set readSending(value) { readSending = value; },
+    get sup() { return sup; }, set sup(value) { sup = value; },
+    get supFreshness() { return supFreshness; }, set supFreshness(value) { supFreshness = value; },
+    get nextFreshness() { return nextFreshness; },
+    get markSupFresh() { return markSupFresh; },
+    get view() { return view; }, set view(value) { view = value; },
+    get current() { return current; }, set current(value) { current = value; },
+    get connect() { return connect; },
+    get markSeen() { return markSeen; },
+  };
+
+  // ───────────────────────────── auth
+  let loginError = null;
+  function setLoginError(next = null) {
+    loginError = next;
+    renderLoginError();
+  }
+  function renderLoginError() {
+    const el = (0, shared.$)("#login-error");
+    if (!el) return;
+    if (!loginError) { el.textContent = ""; return; }
+    el.textContent = loginError.kind === "pair"
+      ? (globalThis.CollieI18n?.localizeServerText?.(loginError.raw) ?? loginError.raw)
+      : (globalThis.CollieI18n?.t("login.badToken") ?? "令牌不对");
+  }
+  function showLogin() {
+    lastTasksVersion = undefined;
+    supFreshness = 0;
+    const appEl = (0, shared.$)("#app");
+    if (appEl && !appEl.hidden) loginError = null;
+    renderLoginError();
+    if (view === "wb") shared.workbench.close();
+    (0, shared.resetTaskPanel)();
+    (0, shared.resetHeaderStatus)?.();
+    (0, shared.dropSnap)();
+    if (appEl) appEl.hidden = true;
+    (0, shared.$)("#login").hidden = false;
+    // Drop the in-memory history mirror on every sign-out/401 path so a stale
+    // list cannot be recalled before the next authenticated boot reloads it.
+    (0, shared.promptHistory)?.clear?.();
+    shared.sharePicker.auth(false);
+    setTimeout(() => (0, shared.$)("#login-token").focus(), 50);
+  }
+  async function login(token) {
+    const sw = (0, shared.beginHeaderStatusAuthSwitch)?.();
+    try {
+      const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
+      if (!res.ok) throw new Error("bad token");
+      globalThis.collieFeedbackDiagnostics?.clear();
+    } finally {
+      (0, shared.endHeaderStatusAuthSwitch)?.(sw);
+    }
+  }
+  // A name the hub shows in its device list, e.g. "iPhone · Safari".
+  function deviceName() {
+    const ua = navigator.userAgent;
+    const dev = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+      : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : (globalThis.CollieI18n?.t("common.device") ?? "设备");
+    const br = /EdgA?\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : (globalThis.CollieI18n?.t("common.browser") ?? "浏览器");
+    return `${dev} · ${br}`;
+  }
+  async function pair(code) {
+    const sw = (0, shared.beginHeaderStatusAuthSwitch)?.();
+    try {
+      const res = await fetch("/api/pair", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, kind: "browser", name: deviceName() }) });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "配对失败");
+      globalThis.collieFeedbackDiagnostics?.clear();
+    } finally {
+      (0, shared.endHeaderStatusAuthSwitch)?.(sw);
+    }
+  }
+  const loginLang = (0, shared.$)("#login .login-lang");
+  loginLang?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-lang-opt]");
+    if (!btn) return;
+    globalThis.CollieI18n?.setLang(btn.dataset.langOpt);
+  });
+  loginLang?.addEventListener("keydown", (e) => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    const btns = [...loginLang.querySelectorAll("[data-lang-opt]")];
+    const idx = btns.indexOf(e.target.closest("[data-lang-opt]"));
+    if (idx < 0 || !btns.length) return;
+    e.preventDefault();
+    const next = btns[(idx + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + btns.length) % btns.length];
+    globalThis.CollieI18n?.setLang(next.dataset.langOpt);
+    next.focus({ preventScroll: true });
+  });
+  (0, shared.$)("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    setLoginError(null);
+    const v = (0, shared.$)("#login-token").value.trim();
+    try {
+      if (/^[A-Z2-7]{8}$/i.test(v)) await pair(v); else await login(v);
+      (0, shared.boot)();
+    } catch (err) {
+      setLoginError(/^[A-Z2-7]{8}$/i.test(v) ? { kind: "pair", raw: err.message } : { kind: "token" });
+    }
+  });
+  globalThis.CollieI18n?.onChange?.(() => renderLoginError());
+  (0, shared.$)("#logout").addEventListener("click", async () => {
+    const sw = (0, shared.beginHeaderStatusAuthSwitch)?.();
+    try {
+      await (0, shared.dropPush)();
+      await fetch("/api/logout", { method: "POST" });
+    } finally {
+      (0, shared.endHeaderStatusAuthSwitch)?.(sw);
+    }
+    shared.workbench.clearAnswers();
+    shared.draftsSignedOut = true;
+    shared.signOutVersion++;
+    (0, shared.$)("#app").hidden = true; // nothing left for pagehide to save
+    await (0, shared.dropSnap)(true);
+    try {
+      for (const k of Object.keys(localStorage)) if (k.startsWith("collie.draft.") || k === "collie.metricsSummary.v1") localStorage.removeItem(k);
+    } catch (err) { console.warn("clearing draft text:", err); }
+    shared.store.del("share-targets");
+    shared.store.del("share-recent");
+    await shared.draftStorage.clear().catch((err) => console.warn("clearing local shares and drafts:", err));
+    (0, shared.notifyDraftChange)(null);
+    location.reload();
+  });
+
+  // ───────────────────────────── live state
+  const initialPaneState = { ok: false, agents: [], shells: [] };
+  let state = initialPaneState;
+  let localState = state;     // this hub's own; state adds the other hubs'
+  function tagState(s, h, online, routerPane) {
+    const k = h.key;
+    const fix = (a) => ({ ...a, hub: k, pane_id: (0, shared.tagged)(a.pane_id, k), machine: (0, shared.tagged)(a.machine, k),
+      workspace_id: a.workspace_id ? (0, shared.tagged)(a.workspace_id, k) : a.workspace_id,
+      // Each hub has its own Collie; only this hub's is "Collie" here.
+      ...((a.is_router ?? a.pane_id === routerPane) ? { name: "Collie · " + h.name, topic: "Collie · " + h.name } : {}) });
+    const ms = s.machines && s.machines.length ? s.machines : [{ id: "", name: h.name, local: true, online: s.ok !== false }];
+    return {
+      agents: (s.agents || []).map(fix), shells: (s.shells || []).map(fix),
+      machines: ms.map((m) => ({ ...m, hub: k, id: (0, shared.tagged)(m.id, k), local: false,
+        name: m.local ? h.name : h.name + " · " + m.name,
+        online: online && (m.local ? s.ok !== false : m.online) })),
+    };
+  }
+  function normPaneState(s) {
+    if (!s || typeof s !== "object") return initialPaneState;
+    if (Array.isArray(s.agents) && Array.isArray(s.shells)) return s;
+    return { ...s, agents: Array.isArray(s.agents) ? s.agents : [], shells: Array.isArray(s.shells) ? s.shells : [] };
+  }
+  function mergedState() {
+    const base = normPaneState(localState);
+    const parts = [...shared.remote.values()].map((r) => r.state).filter(Boolean).map(normPaneState);
+    if (!parts.length) return base;
+    return { ...base,
+      agents: [...base.agents, ...parts.flatMap((p) => p.agents)],
+      shells: [...base.shells, ...parts.flatMap((p) => p.shells)],
+      machines: [...(base.machines && base.machines.length ? base.machines : [{ id: "", name: globalThis.CollieI18n?.t("common.localMachine") ?? "本机", local: true, online: base.ok }]),
+        ...parts.flatMap((p) => p.machines || [])] };
+  }
+  function setLocalState(next) {
+    localState = normPaneState(next);
+    state = mergedState();
+    if (typeof shared.reconcileClearPendingLocal === "function") shared.reconcileClearPendingLocal(null, state.agents);
+  }
+  function remoteChanged() {
+    const m = mergedState();
+    if (typeof shared.pruneSuperAsks === "function") (0, shared.pruneSuperAsks)(m.agents);
+    notifyTransitions(m);
+    state = m;
+    (0, shared.renderSide)();
+    if (view === "pane") (0, shared.renderHead)();
+    if (view === "wb") shared.workbench.refreshAgenda();
+  }
+  function connectHub(h) {
+    let r = shared.remote.get(h.key);
+    if (!r) { r = { state: tagState({}, h, false) }; shared.remote.set(h.key, r); }
+    r.es?.close();
+    const es = r.es = (0, shared.openES)("/api/events?workers=summary", h);
+    let gone;
+    // Older hubs identify their Router by pane ID in the super snapshot.
+    es.addEventListener("super", (e) => {
+      const routerPane = JSON.parse(e.data).router?.pane_id;
+      if (r.routerPane === routerPane) return;
+      r.routerPane = routerPane;
+      if (r.online && r.raw?.agents?.some((a) => a.is_router == null)) {
+        r.state = tagState(r.raw, h, true, routerPane);
+        remoteChanged();
+      }
+    });
+    es.addEventListener("state", (e) => {
+      clearTimeout(gone);
+      r.online = true; r.raw = JSON.parse(e.data);
+      r.state = tagState(r.raw, h, true, r.routerPane);
+      remoteChanged();
+    });
+    es.onerror = () => {
+      // A blip reconnects by itself; only a hub that stays away goes grey.
+      clearTimeout(gone);
+      gone = setTimeout(() => { r.online = false; r.state = tagState({ ...(r.raw || {}), agents: [], shells: [] }, h, false); remoteChanged(); }, 8000);
+      if (es.readyState === EventSource.CLOSED && r.es === es) setTimeout(() => { if (r.es === es) connectHub(h); }, 5000);
+    };
+  }
+  async function loadHubs() {
+    try { shared.hubs = (await (0, shared.api)("/api/hubs")).hubs || []; } catch { return; }
+    shared.shareHubsReady = true;
+    for (const [k, r] of shared.remote) if (!shared.hubs.some((h) => h.key === k)) { r.es?.close(); shared.remote.delete(k); }
+    for (const h of shared.hubs) if (!shared.remote.get(h.key)?.es || shared.remote.get(h.key).url !== h.url) { connectHub(h); shared.remote.get(h.key).url = h.url; }
+    state = mergedState();
+    (0, shared.renderSide)();
+  }
+  const superRead = collieChatUnread.create();
+  let readPlacement = 0, readOpenPending = false, readSending = false;
+  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
+  let freshnessSeq = 0, supFreshness = 0;
+  function nextFreshness() { return ++freshnessSeq; }
+  function markSupFresh() { supFreshness = nextFreshness(); return supFreshness; }
+  let prevStatus = new Map();
+  let view = null;     // "collie" | "auto" | "pane" | null
+  let current = null;  // pane id when view === "pane"
+
+  let lastTasksVersion;
+  // SSE liveness: an OPEN EventSource that has not delivered anything for a
+  // while is a zombie socket. Page resumes reuse a healthy stream instead of
+  // tearing it down, and only reconnect when the socket is actually stale.
+  const SSE_ZOMBIE_MS = 35000;
+  const SSE_CONNECT_GRACE_MS = 10000;
+  const SSE_FOCUS_THROTTLE_MS = 3000;
+  let lastFocusProbeAt = 0;
+  function isMainSSEHealthy(now = Date.now()) {
+    if (!liveEv) return false;
+    // A freshly opened stream that is still handshaking is in progress, not
+    // dead: do not let a focus probe tear it down and start another.
+    if (liveEv.readyState === EventSource.CONNECTING) {
+      return now - (liveEv._bornAt || 0) < SSE_CONNECT_GRACE_MS;
+    }
+    if (liveEv.readyState !== EventSource.OPEN) return false;
+    const at = liveEv._activityAt || 0;
+    if (at > 0 && now - at > SSE_ZOMBIE_MS) return false;
+    return true;
+  }
+  function connect() {
+    // Never stack streams: replacing a live one without closing it leaks a
+    // long-lived /api/events connection and burns the per-origin HTTP/1.1
+    // connection budget.
+    liveEv?.close();
+    const ev = new EventSource("/api/events?workers=summary");
+    ev._bornAt = Date.now();
+    let machineVersions;
+    ev._opened = !!liveEv?._opened;
+    const current = () => liveEv === ev;
+    ev.addEventListener("session-lifecycle", (e) => { if (current()) shared.lifecycleChanged(e); });
+    // The hub sends a named ping every 10s even when nothing changed, so an
+    // idle but healthy stream never looks zombie to the resume probes.
+    ev.addEventListener("ping", () => { ev._activityAt = Date.now(); });
+    ev.addEventListener("tasks-version", (e) => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      if (lastTasksVersion !== undefined && e.data !== lastTasksVersion) shared.tasksVersionChanged?.();
+      lastTasksVersion = e.data;
+    });
+    ev.addEventListener("activity-logs", (e) => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      shared.activityLogsVersionChanged?.();
+    });
+    ev.addEventListener("super", (e) => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      const previous = superRead.read;
+      const follow = view === "collie" && !shared.jumpPinned && (0, shared.superAtBottom)();
+      sup = (0, shared.normSup)(JSON.parse(e.data));
+      (0, shared.renderResourceAlerts)();
+      if (typeof markSupFresh === "function") markSupFresh();
+      superRead.receive(sup.read);
+      (0, shared.applyWorkbench)();
+      if (typeof shared.applyKB === "function") (0, shared.applyKB)();
+      (0, shared.notifyPending)();
+      (0, shared.renderSide)();
+      if (view !== "collie") shared.renderTaskPanel();
+      if (view === "collie") {
+        const keepFollowing = !document.hidden && !readOpenPending && superRead.follow(previous, follow) &&
+          sup.entries.some((entry) => entry.id === superRead.read.latest);
+        if (keepFollowing) superRead.seeLatest();
+        const readChanged = previous?.latest === superRead.read?.latest && previous?.id !== superRead.read?.id;
+        (0, shared.renderSuper)(keepFollowing ? { scrollBottom: true, background: true } : { preserve: readChanged && !follow });
+        if (readOpenPending) (0, shared.openSuperRead)();
+        (0, shared.saveSuperRead)();
+      }
+    });
+    ev.addEventListener("state", (e) => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      localState = normPaneState(JSON.parse(e.data));
+      const versions = JSON.stringify((localState.machines || []).map((m) => [m.id, m.online, m.version]).sort());
+      if (versions !== machineVersions) {
+        machineVersions = versions;
+        (0, shared.checkUpdates)(true);
+      }
+      shared.localShareStateReady = true;
+      const next = mergedState();
+      if (typeof shared.pruneSuperAsks === "function") (0, shared.pruneSuperAsks)(next.agents);
+      notifyTransitions(next);
+      state = next;
+      (0, shared.renderSide)();
+      if (view === "pane") (0, shared.renderHead)();
+      if (view === "collie") (0, shared.renderSuper)();
+      if (view === "wb") shared.workbench.refreshAgenda();
+    });
+    ev.onopen = () => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      machineVersions = undefined;
+      // Reconnecting the stream is a background event: it must never cancel a
+      // deterministic scroll navigation in progress.
+      ev._opened = true;
+      (0, shared.$)("#conn").className = "conn on";
+    };
+    ev.onerror = async () => {
+      if (!current()) return;
+      shared.localShareStateReady = false;
+      shared.missingSince.clear();
+      shared.nextDraftPrune = Infinity;
+      (0, shared.$)("#conn").className = "conn off";
+      sup = (0, shared.normSup)(sup, { live: false });
+      (0, shared.renderResourceAlerts)();
+      try { await (0, shared.api)("/api/session"); } catch {}
+      // A restart can answer with an error status, which closes the stream
+      // for good; open a new one or the page silently goes stale.
+      if (ev.readyState === EventSource.CLOSED) setTimeout(() => { if (current()) connect(); }, 2000);
+    };
+    liveEv = ev;
+  }
+  let liveEv = null;
+  // Reconnect on resume only when the shared stream is actually dead or
+  // zombie-quiet; a healthy OPEN stream survives tab switches untouched.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !isMainSSEHealthy()) connect();
+  });
+  globalThis.addEventListener?.("focus", () => {
+    const now = Date.now();
+    if (now - lastFocusProbeAt < SSE_FOCUS_THROTTLE_MS) return;
+    lastFocusProbeAt = now;
+    if (!isMainSSEHealthy(now)) connect();
+  });
+  globalThis.addEventListener?.("online", () => connect());
+  globalThis.addEventListener?.("pageshow", (e) => { if (e.persisted) connect(); });
+
+  // A finished agent you have open here has been seen: the hub then shows
+  // it as idle everywhere (herdr itself only counts its own terminal).
+  const seenAt = new Map();
+  function markSeen(v) {
+    if (v.status !== "done" || document.hidden || Date.now() - (seenAt.get(v.pane_id) || 0) < 3000) return;
+    seenAt.set(v.pane_id, Date.now());
+    (0, shared.api)("/api/seen", { body: { pane: v.pane_id } }).catch(() => { seenAt.delete(v.pane_id); });
+  }
+  document.addEventListener("visibilitychange", () => { if (view === "pane" && (0, shared.find)(current)) markSeen((0, shared.find)(current)); });
+
+  function notifyTransitions(next) {
+    for (const a of next.agents) {
+      const before = prevStatus.get(a.pane_id);
+      const status = a.quiet_ask ? "working" : (a.status === "blocked" && (a.ask_muted || shared.mutedAsksLocal?.has(a.pane_id))) ? "muted-wait" : a.status;
+      if (before && before !== status) {
+        if (status === "blocked") ping(globalThis.CollieI18n?.t("notify.needsConfirm", { name: (0, shared.title)(a) }) ?? `${(0, shared.title)(a)} 需要你确认`, a, "attn");
+        else if ((before === "working" || before === "compacting") && (a.status === "done" || a.status === "idle") && !(0, shared.isWorker)(a.name) && !(0, shared.isLocalRouter)(a)) {
+          ping(globalThis.CollieI18n?.t("notify.finished", { name: (0, shared.title)(a) }) ?? `${(0, shared.title)(a)} 完成了`, a);
+        }
+      }
+    }
+    prevStatus = new Map(next.agents.map((a) => [a.pane_id, a.quiet_ask ? "working" : a.status]));
+  }
+
+  function ping(msg, a, kind) {
+    if (a.pane_id !== current || document.hidden) {
+      (0, shared.toast)(msg, kind);
+      if (document.hidden && (0, shared.canNotify)()) {
+        if (a.status === "blocked") { if (!(0, shared.pushedHere)(a.pane_id)) (0, shared.notifyAsk)(a); }
+        else (0, shared.systemNotify)({ body: msg, tag: a.pane_id, hash: "#/p/" + encodeURIComponent(a.pane_id) });
+      }
+    }
+  }
+
+});

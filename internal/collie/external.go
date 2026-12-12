@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -32,27 +32,49 @@ type External struct {
 	Kind    string    `json:"kind"`
 	PID     int       `json:"pid"`
 	Cwd     string    `json:"cwd"`
-	App     string    `json:"app,omitempty"` // the terminal it runs in
+	App     string    `json:"app,omitempty"`     // the terminal it runs in
+	Surface string    `json:"surface,omitempty"` // the agent's client: "cli", "desktop", or "" when its record doesn't say
 	Started time.Time `json:"started"`
 	Session string    `json:"session,omitempty"`
 	Title   string    `json:"title,omitempty"`
 	Updated time.Time `json:"updated,omitempty"`
-	Machine string    `json:"machine,omitempty"`
-	Status  string    `json:"status,omitempty"` // working | idle | blocked, when the agent says
-	// CanSend: a message can go to it where it runs (Claude's peer inbox, the
-	// Codex daemon); otherwise ReadOnly says why.
+	// SourceUpdated is the transcript file's mtime, shared with transcript patches.
+	SourceUpdated time.Time `json:"source_updated,omitzero"`
+	HumanAt       time.Time `json:"human_at,omitzero"` // the human's last message in it, else its start
+	Machine       string    `json:"machine,omitempty"`
+	Status        string    `json:"status,omitempty"` // working | idle | blocked, when the agent says
+	// CanSend: a message can go to it natively where it runs (Claude's peer
+	// inbox, Codex's shared daemon, a desktop app) or via a native headless
+	// turn for exited CLI sessions; otherwise ReadOnly says why.
 	CanSend  bool   `json:"can_send,omitempty"`
+	SendVia  string `json:"send_via,omitempty"` // "queue-cli" | "headless" | "app" | "queue" | ""
 	ReadOnly string `json:"read_only,omitempty"`
 	// Live: it runs right now (a process, or a turn the app is running). A
 	// desktop app's conversation is listed while it rests too.
 	Live bool `json:"live"`
 	// CanTakeOver: it can be continued in a herdr pane from here.
 	CanTakeOver bool `json:"can_take_over,omitempty"`
+	// CanStop: an active Collie-started headless turn can be stopped here.
+	CanStop bool `json:"can_stop,omitempty"`
+	// Alias: the launcher alias it was started through, to take it over
+	// through; AliasChoices: the aliases that fit as well, when they differ.
+	Alias        string   `json:"alias,omitempty"`
+	AliasChoices []string `json:"alias_choices,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Effort       string   `json:"effort,omitempty"`
+	Scheduled    bool     `json:"scheduled,omitempty"`
+	Pinned       bool     `json:"pinned,omitempty"`
+	ProjectDir   string   `json:"project_dir,omitempty"` // sidebar grouping for a reassigned desktop task
 
 	path, format string
-	reg          *claudeReg
-	desktop      bool   // listed from a desktop app's index (desktop.go)
-	via          string // "app": a message goes through the Codex App's message bus
+	// startDir: where it was started, to resume it there (empty: Cwd).
+	startDir           string
+	reg                *claudeReg
+	launch             *procLaunch // how its process was started; nil if unknown
+	desktop            bool        // listed from a desktop app's or CLI's index (desktop.go)
+	agySharedWorkspace bool        // more than one live AGY process uses this directory
+	agyCandidate       bool        // workspace match, useful for reading only
+	agyStarted         time.Time   // process start confirmed for takeover
 }
 
 type proc struct {
@@ -67,7 +89,11 @@ type proc struct {
 var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
 
 func listProcs() (map[int]*proc, error) {
-	out, err := exec.Command("ps", "-axww", "-o", "pid=,ppid=,tty=,etime=,command=").Output()
+	return listProcsContext(context.Background())
+}
+
+func listProcsContext(ctx context.Context) (map[int]*proc, error) {
+	out, err := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,ppid=,tty=,etime=,command=").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -85,17 +111,22 @@ func listProcs() (map[int]*proc, error) {
 		p.name = progName(p.args)
 		ps[pid] = p
 	}
-	return ps, nil
+	return ps, sc.Err()
 }
 
 // progName is the program a command line runs; for "node …/codex.js" it is
 // the script.
 func progName(args []string) string {
-	n := strings.TrimPrefix(filepath.Base(args[0]), "-")
-	if (n == "node" || n == "bun") && len(args) > 1 && !strings.HasPrefix(args[1], "-") {
-		n = filepath.Base(args[1])
-	}
+	n := strings.TrimPrefix(filepath.Base(args[progIndex(args)]), "-")
 	return strings.TrimSuffix(strings.TrimSuffix(n, ".js"), ".mjs")
+}
+
+// progIndex: where the program is in a command line, past node or bun.
+func progIndex(args []string) int {
+	if n := filepath.Base(args[0]); (n == "node" || n == "bun") && len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+		return 1
+	}
+	return 0
 }
 
 // parseEtime reads ps's [[dd-]hh:]mm:ss.
@@ -147,7 +178,21 @@ func terminalApp(ps map[int]*proc, p *proc) (app string, inHerdr bool) {
 	return app, false
 }
 
+// launchShell is the shell a Claude was typed into, on the same terminal, or
+// nil. Claude Code moves its own process into the worktrees it enters, so
+// where it is now is not where it should resume: the shell's directory is.
+func launchShell(ps map[int]*proc, p *proc) *proc {
+	if q := ps[p.ppid]; q != nil && q.tty == p.tty && shells[strings.ToLower(q.name)] {
+		return q
+	}
+	return nil
+}
+
 func cwdOf(pids []int) map[int]string {
+	return cwdOfContext(context.Background(), pids)
+}
+
+func cwdOfContext(ctx context.Context, pids []int) map[int]string {
 	m := map[int]string{}
 	if runtime.GOOS == "linux" {
 		for _, pid := range pids {
@@ -164,58 +209,57 @@ func cwdOf(pids []int) map[int]string {
 	for i, p := range pids {
 		ids[i] = strconv.Itoa(p)
 	}
-	out, _ := exec.Command("lsof", "-a", "-d", "cwd", "-p", strings.Join(ids, ","), "-Fpn").Output()
+	out, _ := exec.CommandContext(ctx, "lsof", "-a", "-d", "cwd", "-p", strings.Join(ids, ","), "-Fpn").Output()
 	pid := 0
 	for _, l := range strings.Split(string(out), "\n") {
 		switch {
 		case strings.HasPrefix(l, "p"):
 			pid, _ = strconv.Atoi(l[1:])
 		case strings.HasPrefix(l, "n") && pid != 0:
-			m[pid] = l[1:]
+			m[pid] = decodeLsofPath(l[1:])
 		}
 	}
 	return m
 }
 
-// externalCache keeps discovery cheap when several viewers poll.
-var externalCache struct {
-	sync.Mutex
-	at   time.Time
-	list []*External
+func transcriptSourceModTime(path, format string) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	fi, err := os.Stat(resolveTranscriptPath(path, format))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
 }
 
-// externalSessions finds interactive agents on this machine outside herdr.
-func (s *Server) externalSessions() []*External {
+// externalCache keeps discovery cheap when several viewers poll. A non-nil
+// ready channel marks a refresh in flight: concurrent callers wait for it
+// instead of each running their own process scan, so a burst of requests can
+// never pile up blocked discoveries. gen is the invalidation generation: a
+// refresh that lost a forgetExternal() while scanning must not publish its
+// stale snapshot over the invalidation.
+var externalCache struct {
+	sync.Mutex
+	at    time.Time
+	list  []*External
+	gen   uint64
+	ready chan struct{}
+}
+
+const externalCacheTTL = 4 * time.Second
+
+// listExternalProcs is the process-scan seam for externalSessions tests.
+var listExternalProcs = listProcs
+
+func forgetExternal() {
 	externalCache.Lock()
-	defer externalCache.Unlock()
-	if time.Since(externalCache.at) < 4*time.Second && externalCache.list != nil {
-		return externalCache.list
-	}
-	ps, err := listProcs()
-	if err != nil {
-		return []*External{}
-	}
-	var cands []*proc
-	for _, p := range ps {
-		kind := externalKinds[p.name]
-		if kind == "" || p.tty == "" || strings.HasPrefix(p.tty, "?") {
-			continue
-		}
-		// One agent can be a wrapper plus its real process; keep the outer one.
-		if parent := ps[p.ppid]; parent != nil && externalKinds[parent.name] == kind {
-			continue
-		}
-		cands = append(cands, p)
-	}
-	pids := make([]int, 0, len(cands))
-	for _, p := range cands {
-		pids = append(pids, p.pid)
-	}
-	cwds := cwdOf(pids)
-	now := time.Now()
-	list := []*External{}
-	// Claude registers each interactive process (maybe a wrapper's child).
-	regs := s.claudeRegs()
+	externalCache.at = time.Time{}
+	externalCache.gen++
+	externalCache.Unlock()
+}
+
+func claudeProcessRegistrations(ps map[int]*proc, regs map[int]*claudeReg) map[int]*claudeReg {
 	regOf := map[int]*claudeReg{}
 	for pid, r := range regs {
 		for q, n := ps[pid], 0; q != nil && n < 4; q, n = ps[q.ppid], n+1 {
@@ -224,21 +268,117 @@ func (s *Server) externalSessions() []*External {
 			}
 		}
 	}
-	used := map[int]bool{}
+	return regOf
+}
+
+// externalSessions finds interactive agents on this machine outside herdr.
+// Cache reads and the singleflight decision take the lock only briefly; the
+// process scan and all its I/O run in discoverExternalSessions without it.
+func (s *Server) externalSessions() []*External {
+	externalCache.Lock()
+	if time.Since(externalCache.at) < externalCacheTTL && externalCache.list != nil {
+		list := externalCache.list
+		externalCache.Unlock()
+		return list
+	}
+	ready := externalCache.ready
+	if ready == nil {
+		ready = make(chan struct{})
+		externalCache.ready = ready
+		gen := externalCache.gen
+		externalCache.Unlock()
+
+		var list []*External
+		ok := false
+		// Publication and waiter release run in a defer so a panicking
+		// discovery still clears ready: a dead leader must not park every
+		// later caller on a channel that never closes.
+		defer func() {
+			externalCache.Lock()
+			if ok && externalCache.gen == gen {
+				externalCache.at = time.Now()
+				externalCache.list = list
+			}
+			if externalCache.ready == ready {
+				externalCache.ready = nil
+			}
+			close(ready)
+			externalCache.Unlock()
+		}()
+		list, ok = s.discoverExternalSessions()
+		if !ok {
+			return []*External{}
+		}
+		return list
+	}
+	externalCache.Unlock()
+	<-ready
+	// The leader may have failed, been fenced by an invalidation, or its
+	// snapshot may already have aged out; re-entering either takes the fresh
+	// snapshot or starts the next refresh.
+	return s.externalSessions()
+}
+
+// discoverExternalSessions scans the machine's processes and sessions. It does
+// no cache locking: callers coordinate through externalSessions.
+func (s *Server) discoverExternalSessions() ([]*External, bool) {
+	ps, err := listExternalProcs()
+	if err != nil {
+		return nil, false
+	}
+	var cands []*proc
+	children := map[int][]int{}
+	for _, p := range ps {
+		kind := externalKinds[p.name]
+		if kind == "" || p.tty == "" || strings.HasPrefix(p.tty, "?") {
+			continue
+		}
+		// One agent can be a wrapper plus its real process; keep the outer one.
+		if parent := ps[p.ppid]; parent != nil && externalKinds[parent.name] == kind {
+			children[parent.pid] = append(children[parent.pid], p.pid)
+			continue
+		}
+		cands = append(cands, p)
+	}
+	pids := make([]int, 0, len(cands))
+	for _, p := range cands {
+		pids = append(pids, p.pid)
+		if q := launchShell(ps, p); q != nil && externalKinds[p.name] == "claude" {
+			pids = append(pids, q.pid)
+		}
+	}
+	cwds := cwdOf(pids)
+	agyProcesses := make(map[string]int)
+	for _, p := range cands {
+		if externalKinds[p.name] == "agy" {
+			agyProcesses[cwds[p.pid]]++
+		}
+	}
+	now := time.Now()
+	list := []*External{}
+	// Claude registers each interactive process (maybe a wrapper's child).
+	regs := s.claudeRegs()
+	regOf := claudeProcessRegistrations(ps, regs)
 	for _, p := range cands {
 		app, inHerdr := terminalApp(ps, p)
-		if r := regOf[p.pid]; r != nil {
-			used[r.PID] = true
-		}
 		if inHerdr {
 			continue
 		}
 		kind := externalKinds[p.name]
-		e := &External{ID: fmt.Sprintf("%s-%d", kind, p.pid), Kind: kind, PID: p.pid, Cwd: cwds[p.pid], App: app, Started: now.Add(-p.age), Live: true}
-		s.locateExternal(e, p)
+		e := &External{ID: fmt.Sprintf("%s-%d", kind, p.pid), Kind: kind, PID: p.pid, Cwd: cwds[p.pid], App: app, Surface: surfaceCLI, Started: now.Add(-p.age), Live: true}
+		if q := launchShell(ps, p); q != nil && kind == "claude" {
+			e.startDir = cwds[q.pid]
+		}
+		if kind != "agy" {
+			e.launch = memoFor(p.pid, e.Started).launch
+		} else {
+			e.agySharedWorkspace = agyProcesses[e.Cwd] > 1
+		}
 		e.reg = regOf[p.pid]
+		s.locateExternal(e, p, children[p.pid]...)
 		s.reachable(e)
 		if e.path != "" {
+			e.SourceUpdated = transcriptSourceModTime(e.path, e.format)
 			if fi, err := os.Stat(e.path); err == nil {
 				e.Updated = fi.ModTime()
 			}
@@ -246,45 +386,109 @@ func (s *Server) externalSessions() []*External {
 		}
 		list = append(list, e)
 	}
-	// The desktop apps' conversations, running or resting (desktop.go).
-	listed := map[string]bool{}
-	for _, e := range list {
-		e.CanTakeOver = e.Session != ""
-		if e.Session != "" {
-			listed[e.Session] = true
+	// The desktop apps' conversations, running or resting (desktop.go),
+	// less those listed already: here, or running in a herdr pane (a Codex
+	// in herdr on the shared daemon shows in the App too).
+	listed := map[string]*External{}
+	if s.herdr != nil {
+		for _, pane := range s.titlesFor("", context.Background()) {
+			if pane.Session != "" {
+				listed[pane.Session] = nil
+			}
 		}
 	}
+	aliases, aliasesAt := s.localAliasesAt()
+	for _, e := range list {
+		e.CanTakeOver = e.Session != "" && e.path != "" && e.Cwd != "" && !e.agyCandidate
+		if e.CanTakeOver && e.Kind == "agy" {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			e.agyStarted = agyProcessStart(ctx, e.PID)
+			cancel()
+			e.CanTakeOver = !e.agyStarted.IsZero()
+		}
+		if e.Session != "" {
+			listed[e.Session] = e
+		}
+		if m := launchMemos[e.PID]; m != nil && e.Session != "" {
+			if !m.aliasesAt.Equal(aliasesAt) {
+				m.alias, m.choices = guessAlias(e, aliases, s.home)
+				m.aliasesAt = aliasesAt
+			}
+			e.Alias, e.AliasChoices = m.alias, m.choices
+		}
+	}
+	forgetLaunches(ps)
 	list = append(list, s.desktopSessions(regs, listed, now)...)
 	// Collie's own workers (a herdr pane while they run, its history after)
 	// are listed as Collie's, not as the computer's other sessions.
+	var codexAuto, codexPin map[string]bool
+	claudeSched := map[string]map[string]bool{}
+	claudeScheduled := func(dir, session string) bool {
+		if dir == "" || session == "" {
+			return false
+		}
+		m, ok := claudeSched[dir]
+		if !ok {
+			m = claudeScheduledIn(dir)
+			claudeSched[dir] = m
+		}
+		return m[session]
+	}
 	kept := list[:0]
 	for _, e := range list {
 		if !collieSession(e.Title) {
+			if e.Session != "" && s.headless.running(e.Session) {
+				e.Live = true
+				e.Status = "working"
+				e.CanSend = true
+				e.SendVia = "headless"
+				e.ReadOnly = ""
+				e.CanTakeOver = false
+				e.CanStop = true
+			}
+			e.HumanAt = humanAt(e.path, e.format)
+			if e.path != "" {
+				u := contextUsage(e.path, e.format, 0)
+				e.Model, e.Effort = u.Model, u.Effort
+			}
+			if e.Session != "" {
+				switch e.Kind {
+				case "codex":
+					if !e.desktop {
+						if codexAuto == nil {
+							codexAuto = s.codexScheduledIDs()
+							codexPin = s.codexPinnedIDs()
+						}
+						e.Scheduled = codexAuto[e.Session]
+						e.Pinned = codexPin[e.Session]
+					}
+				case "claude":
+					if !e.Scheduled {
+						e.Scheduled = claudeScheduled(e.Cwd, e.Session) || claudeScheduled(e.startDir, e.Session)
+					}
+				}
+			}
 			kept = append(kept, e)
 		}
 	}
 	list = kept
 	sortSessions(list)
-	externalCache.at, externalCache.list = now, list
-	return list
+	return list, true
 }
 
 // reachable works out whether a message can reach e where it runs.
 func (s *Server) reachable(e *External) {
 	switch e.Kind {
 	case "claude":
-		if e.reg == nil {
+		if e.reg == nil || e.Session != e.reg.SessionID {
 			e.ReadOnly = "找不到这个 Claude 会话的登记信息，只能看"
 			return
 		}
 		e.Status = e.reg.state()
-		if e.Session == "" {
-			e.Session = e.reg.SessionID
-		}
 		e.CanSend, e.ReadOnly = e.reg.canSend()
 	case "codex":
-		if e.Session == "" {
-			e.ReadOnly = "这个 Codex 还没开始对话：先在那边说第一句，之后就能从这里发消息"
+		if e.path == "" {
+			e.ReadOnly = "还没有确认这个 Codex 进程对应的会话记录"
 			return
 		}
 		ids, err := s.codexLoaded()
@@ -295,120 +499,24 @@ func (s *Server) reachable(e *External) {
 			e.ReadOnly = "这个 Codex 会话没有在共享后台里运行（旧版本，或用了独立的后台），只能看"
 		default:
 			e.CanSend = true
+			e.SendVia = "queue-cli"
 		}
 	default:
+		if e.path == "" {
+			e.ReadOnly = "还没有确认这个 Antigravity 进程对应的会话记录"
+			return
+		}
 		e.ReadOnly = "Antigravity 不支持从外面发消息；要对话可以在 herdr 里接管"
 	}
 }
 
-var conversationRe = regexp.MustCompile(`^[0-9a-f-]{16,}$`)
-
-// locateExternal finds the conversation file an external agent is writing.
-func (s *Server) locateExternal(e *External, p *proc) {
-	since := e.Started.Add(-5 * time.Second)
-	switch e.Kind {
-	case "claude":
-		root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
-		// Claude Code registers each interactive process with its session id.
-		var reg struct {
-			SessionID string `json:"sessionId"`
-		}
-		if b, err := os.ReadFile(filepath.Join(root, "sessions", strconv.Itoa(p.pid)+".json")); err == nil && json.Unmarshal(b, &reg) == nil && reg.SessionID != "" {
-			e.Session = reg.SessionID
-			if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", reg.SessionID+".jsonl")); len(m) > 0 {
-				e.path, e.format = m[0], "claude"
-				return
-			}
-		}
-		if e.Cwd != "" {
-			slug := strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(e.Cwd)
-			if f := newestSince(filepath.Join(root, "projects", slug, "*.jsonl"), since); f != "" {
-				e.path, e.format = f, "claude"
-				e.Session = strings.TrimSuffix(filepath.Base(f), ".jsonl")
-			}
-		}
-	case "codex":
-		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		files, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl"))
-		var best string
-		var bestAt time.Time
-		for _, f := range files {
-			fi, err := os.Stat(f)
-			if err != nil || fi.ModTime().Before(since) {
-				continue
-			}
-			id, cwd := codexMeta(f)
-			if cwd != e.Cwd || fi.ModTime().Before(bestAt) {
-				continue
-			}
-			best, bestAt, e.Session = f, fi.ModTime(), id
-		}
-		if best != "" {
-			e.path, e.format = best, "codex"
-		}
-	case "agy":
-		brain := filepath.Join(s.agyCLIHome(), "brain")
-		for i, a := range p.args {
-			if (a == "--conversation" || a == "-c") && i+1 < len(p.args) && conversationRe.MatchString(p.args[i+1]) {
-				f := filepath.Join(brain, p.args[i+1], ".system_generated", "logs", "transcript.jsonl")
-				if isFile(f) {
-					e.Session, e.path, e.format = p.args[i+1], f, "agy"
-					return
-				}
-			}
-		}
-		if e.Cwd == "" {
-			return
-		}
-		index := agyWorkspaces(filepath.Dir(brain))
-		var bestAt time.Time
-		for id, wss := range index {
-			match := false
-			for _, w := range wss {
-				match = match || w == strings.TrimSuffix(filepath.Clean(e.Cwd), "/")
-			}
-			if !match {
-				continue
-			}
-			f := filepath.Join(brain, id, ".system_generated", "logs", "transcript.jsonl")
-			fi, err := os.Stat(f)
-			if err != nil || fi.ModTime().Before(since) || fi.ModTime().Before(bestAt) {
-				continue
-			}
-			e.Session, e.path, e.format, bestAt = id, f, "agy", fi.ModTime()
-		}
+// launchEnv: a variable as the agent was started with it; an alias may point
+// it at another config directory.
+func (e *External) launchEnv(name string) string {
+	if e.launch == nil {
+		return ""
 	}
-}
-
-func newestSince(glob string, since time.Time) string {
-	files, _ := filepath.Glob(glob)
-	var best string
-	var at time.Time
-	for _, f := range files {
-		if fi, err := os.Stat(f); err == nil && !fi.ModTime().Before(since) && fi.ModTime().After(at) {
-			best, at = f, fi.ModTime()
-		}
-	}
-	return best
-}
-
-// codexMeta reads a rollout's session id and cwd from its first line.
-func codexMeta(path string) (id, cwd string) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", ""
-	}
-	defer f.Close()
-	r := bufio.NewReaderSize(f, 64<<10)
-	line, _ := r.ReadBytes('\n')
-	var m struct {
-		Payload struct {
-			ID  string `json:"id"`
-			Cwd string `json:"cwd"`
-		} `json:"payload"`
-	}
-	json.Unmarshal(line, &m)
-	return m.Payload.ID, m.Payload.Cwd
+	return e.launch.env[name]
 }
 
 // externalByID looks a session up in a list at most a few seconds old.
@@ -513,6 +621,22 @@ func (r *remoteLists) get(machine string) ([]*External, bool) {
 	return c.list, time.Since(c.at) < remoteFresh || c.busy
 }
 
+// Replace the snapshot so a refresh started before the deletion cannot
+// republish the old row. Keep the other sessions visible while it refreshes.
+func (r *remoteLists) dropSession(machine, kind, session string) {
+	r.Lock()
+	defer r.Unlock()
+	if c := r.m[machine]; c != nil {
+		list := make([]*External, 0, len(c.list))
+		for _, row := range c.list {
+			if row.Session != session || externalKinds[row.Kind] != kind {
+				list = append(list, row)
+			}
+		}
+		r.m[machine] = &remoteList{at: c.at, list: list}
+	}
+}
+
 // refreshRemoteExternal asks a computer for its sessions and keeps the answer.
 func (s *Server) refreshRemoteExternal(m Machine) []*External {
 	r := remoteExternal
@@ -531,32 +655,51 @@ func (s *Server) refreshRemoteExternal(m Machine) []*External {
 	r.Unlock()
 	list := s.fetchRemoteExternal(m)
 	r.Lock()
+	defer r.Unlock()
+	if current := r.m[m.ID]; current != c {
+		return current.list
+	}
 	c.busy = false
 	if list != nil {
 		c.at, c.list = time.Now(), list
 	}
-	r.Unlock()
 	return list
 }
 
 func (s *Server) fetchRemoteExternal(m Machine) []*External {
+	list, err := s.fetchRemoteExternalChecked(context.Background(), m)
+	if err != nil {
+		return nil
+	}
+	return list
+}
+
+// fetchRemoteExternalChecked is the safety-critical variant used when a history
+// handover must prove whether a restored session is still held by a process.
+func (s *Server) fetchRemoteExternalChecked(ctx context.Context, m Machine) ([]*External, error) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
 	client, err := s.herdr.Client(m.ID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/external", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://node/api/external", nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("node %s external sessions: HTTP %d", m.ID, resp.StatusCode)
+	}
 	var body struct {
 		Sessions []*External `json:"sessions"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&body) != nil {
-		return nil
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, err
 	}
 	for _, e := range body.Sessions {
 		e.ID, e.Machine = join(e.ID, m.ID), m.ID
@@ -564,59 +707,7 @@ func (s *Server) fetchRemoteExternal(m Machine) []*External {
 	if body.Sessions == nil {
 		body.Sessions = []*External{}
 	}
-	return body.Sessions
-}
-
-// streamExternal follows an external agent's conversation, read-only.
-func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
-	e := s.viewableByID(r.PathValue("id"))
-	if e == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
-		return
-	}
-	sse, ok := newSSE(w)
-	if !ok {
-		return
-	}
-	send := func(ev string, v any) bool { b, _ := json.Marshal(v); return sse.send(ev, b) == nil }
-	if !send("meta", map[string]any{"structured": e.path != ""}) {
-		return
-	}
-	var tr *transcript
-	var ms msgSync
-	if e.path != "" {
-		tr = newTranscript(e.path, e.format)
-		tr.openTail()
-	}
-	first, beat := true, time.Now()
-	checked := time.Now()
-	for {
-		if tr != nil && (tr.update() || first) {
-			if p := ms.patch(tr); p != nil {
-				if !send("patch", p) {
-					return
-				}
-				beat = time.Now()
-			}
-		}
-		first = false
-		if time.Since(checked) >= time.Second {
-			checked = time.Now()
-			if !e.desktop && !alive(e.PID) {
-				send("gone", map[string]any{})
-				return
-			}
-		}
-		if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
+	return body.Sessions, nil
 }
 
 // takeOverExternal stops an external agent and resumes its conversation in a
@@ -627,46 +718,84 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
 		return
 	}
-	if e.Session == "" || e.Cwd == "" {
+	if e.Session == "" || e.Cwd == "" || (!e.desktop && e.path == "") {
 		writeJSON(w, 409, map[string]any{"error": "找不到这个会话的记录，没法在 herdr 里续上"})
 		return
 	}
 	if !e.CanTakeOver {
-		writeJSON(w, 409, map[string]any{"error": "这个会话要在 " + e.App + " 里继续"})
+		message := "无法确认这个进程对应的会话，不能接管"
+		if e.desktop {
+			message = "这个会话要在 " + e.App + " 里继续"
+		}
+		writeJSON(w, 409, map[string]any{"error": message})
 		return
+	}
+	var body struct {
+		Alias *string `json:"alias"` // nil: the one it was started through
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	pane, ws, name, usedAlias, status, err := s.resumeExternal(ctx, e, body.Alias)
+	var he *HerdrError
+	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+		if status != 0 {
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pane_id": pane, "workspace_id": ws, "name": name, "alias": usedAlias})
+}
+
+// resumeExternal stops a live external process (if any) and resumes its
+// conversation in a new herdr pane on this machine, in the same directory.
+func (s *Server) resumeExternal(ctx context.Context, e *External, aliasName *string) (pane, ws, name, usedAlias string, status int, err error) {
+	herdrKind := kinds[e.Kind]
+	releaseSession, ok := s.sessionLaunches.tryAcquire("", herdrKind, e.Session)
+	if !ok {
+		return "", "", "", "", 409, errors.New("这个会话正在接管或启动中，请稍候")
+	}
+	defer releaseSession()
+	chosen := e.Alias
+	if aliasName != nil {
+		chosen = *aliasName
+	} else if e.launch != nil {
+		chosen, _ = guessAlias(e, s.localAliases(ctx, true), s.home)
+	}
+	var alias *LauncherAlias
+	if chosen != "" {
+		a, err := s.aliasOn(ctx, "", chosen, herdrKind)
+		if err != nil {
+			return "", "", "", "", 400, err
+		}
+		alias = a
+	}
+	if e.Kind == "agy" && e.PID > 0 && !s.sameExternalAgy(ctx, e) {
+		return "", "", "", "", 409, errors.New("原来的 Antigravity 进程或会话已经变化，请刷新后再接管")
 	}
 	args := resumeArgs(e.Kind, e.Session)
 	// Two processes writing one conversation would garble it: stop the
 	// original first, the way Ctrl-C would, and give it a moment to save.
-	if e.PID > 0 && alive(e.PID) {
-		syscall.Kill(e.PID, syscall.SIGINT)
-		for i := 0; i < 30 && alive(e.PID); i++ {
-			if i == 10 {
-				syscall.Kill(e.PID, syscall.SIGTERM)
-			}
-			time.Sleep(200 * time.Millisecond)
+	if err := s.interruptExternalProcess(ctx, e); err != nil {
+		status := 0
+		var he *handoverError
+		if errors.As(err, &he) {
+			status = he.status
 		}
-		if alive(e.PID) {
-			writeJSON(w, 409, map[string]any{"error": "原来的进程没有退出（PID " + strconv.Itoa(e.PID) + "），请先在那个终端里退出它"})
-			return
-		}
+		return "", "", "", "", status, err
 	}
-	externalCache.Lock()
-	externalCache.at = time.Time{}
-	externalCache.Unlock()
-	name := e.Kind + "-" + strconv.Itoa(e.PID)
+	forgetExternal()
+	forgetDesktopRows()
+	name = e.Kind + "-" + strconv.Itoa(e.PID)
 	if e.PID == 0 {
 		name = e.Kind + "-" + strings.SplitN(e.Session, "-", 2)[0]
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-	pane, ws, err := s.startAgent(ctx, "", kinds[e.Kind], name, e.Cwd, name, args)
-	var he *HerdrError
-	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"pane_id": pane, "workspace_id": ws, "name": name})
+	pane, ws, err = s.startAgentAs(ctx, "", herdrKind, name, cmp.Or(e.startDir, e.Cwd), name, alias, args)
+	return pane, ws, name, chosen, 0, err
 }
 
 // sortSessions puts running sessions first, then the most recently active.
@@ -690,7 +819,7 @@ func lastActive(e *External) time.Time {
 // message (a worker's brief, or the event batches Collie delivers).
 func collieSession(title string) bool {
 	t := strings.TrimSpace(title)
-	return strings.HasPrefix(t, "[collie]") || strings.HasPrefix(t, "You are worker ")
+	return strings.HasPrefix(t, "[collie]") || strings.HasPrefix(t, workerBriefStart)
 }
 
 // revealExternal brings the session up in the app it runs in, on this
@@ -710,7 +839,7 @@ func (s *Server) revealExternal(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case e.Kind == "claude" && strings.HasPrefix(e.ID, "cd-"):
 		link = "claude://code/needs-input?source=collie&session=" + url.QueryEscape("local_"+strings.TrimPrefix(e.ID, "cd-"))
-	case e.Kind == "codex" && e.via == "app" && e.Session != "":
+	case e.Kind == "codex" && e.SendVia == "app" && e.Session != "":
 		link = "codex://threads/" + url.PathEscape(e.Session)
 	default:
 		writeJSON(w, 409, map[string]any{"error": "这个会话没法从这里在 " + e.App + " 里打开"})

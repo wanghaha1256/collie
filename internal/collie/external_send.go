@@ -14,10 +14,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -48,27 +52,61 @@ type claudeReg struct {
 	Name       string `json:"name"`
 	Socket     string `json:"messagingSocketPath"`
 	Protocol   int    `json:"peerProtocol"`
+	UpdatedAt  int64  `json:"updatedAt"`
 	dir        string
 }
 
 // claudeRegs reads the live claudes' registrations, by pid.
 func (s *Server) claudeRegs() map[int]*claudeReg {
+	return s.claudeRegsIn(s.claudeConfigDirs("")...)
+}
+
+func (s *Server) claudeRegsIn(roots ...string) map[int]*claudeReg {
 	out := map[int]*claudeReg{}
-	dir := filepath.Join(envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude")), "sessions")
-	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil || len(b) > 1<<20 {
-			continue
+	for _, root := range roots {
+		dir := filepath.Join(root, "sessions")
+		files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil || len(b) > 1<<20 {
+				continue
+			}
+			var r claudeReg
+			if json.Unmarshal(b, &r) != nil || r.PID <= 0 || r.SessionID == "" || !alive(r.PID) {
+				continue
+			}
+			r.dir = dir
+			out[r.PID] = &r
 		}
-		var r claudeReg
-		if json.Unmarshal(b, &r) != nil || r.PID <= 0 || r.SessionID == "" || !alive(r.PID) {
-			continue
-		}
-		r.dir = dir
-		out[r.PID] = &r
 	}
 	return out
+}
+
+func (s *Server) claudeConfigDirs(extra string) []string {
+	dirs := []string{filepath.Clean(claudeRoot(s.home))}
+	seen := map[string]bool{dirs[0]: true}
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	add(extra)
+	if snap, ok := s.aliases.get(""); ok {
+		for _, a := range snap.rep.Aliases {
+			if a.Kind != "claude" {
+				continue
+			}
+			if raw := a.rawEnv["CLAUDE_CONFIG_DIR"]; raw != "" && !shellOnly(raw) {
+				add(expandTilde(raw, s.home))
+			}
+		}
+	}
+	return dirs
 }
 
 func (r *claudeReg) state() string {
@@ -258,7 +296,111 @@ func jsonInner(s string) string {
 
 // ---------------------------------------------------------------- Codex
 
-func (s *Server) codexHome() string { return envOr("CODEX_HOME", filepath.Join(s.home, ".codex")) }
+func (s *Server) codexHome() string { return codexRoot(s.home) }
+
+// codexVariantPrefix marks sibling config homes Codex variants use next to
+// the primary one, e.g. ~/.codex-openai.
+const codexVariantPrefix = ".codex-"
+
+// codexRootsCache memoizes the variant-home scan. Entries under home change
+// rarely, so home's own mtime (bumped on entry add/remove/rename) is the
+// invalidation key; the CODEX_HOME override is resolved on every call.
+var codexRootsCache struct {
+	sync.Mutex
+	home     string
+	mod      time.Time
+	variants []string
+}
+
+// claudeRoot and codexRoot: where Claude Code and Codex keep their files.
+func claudeRoot(home string) string {
+	return envOr("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+}
+func codexRoot(home string) string { return envOr("CODEX_HOME", filepath.Join(home, ".codex")) }
+
+// codexRoots returns the Codex config roots searched for sessions and thread
+// indexes, in priority order. The primary codexRoot(home) is always first.
+// It is followed by every real .codex-* directory directly under home, sorted
+// by name; duplicates of the primary (e.g. CODEX_HOME pointing at one of
+// them, or HOME being a symlink while CODEX_HOME uses the resolved target)
+// are removed by physical identity. Home is read non-recursively: variant
+// homes are discovered by name only, and their own bounded scans happen
+// elsewhere. Missing, non-directory or unreadable entries are skipped.
+func codexRoots(home string) []string {
+	primary := filepath.Clean(codexRoot(home))
+	roots := []string{primary}
+	for _, root := range codexVariantRoots(home) {
+		if sameCodexRoot(primary, root) {
+			continue
+		}
+		roots = append(roots, root)
+	}
+	return roots
+}
+
+// sameCodexRoot reports whether two paths denote the same directory. The
+// clean string comparison handles identical spellings; when they differ the
+// paths are resolved through symlinks so a linked HOME and its physical
+// target compare equal. If either path cannot be resolved, the clean string
+// comparison result is kept, leaving missing or unreadable paths untouched.
+func sameCodexRoot(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	realA, realB := realDir(a), realDir(b)
+	if realA == "" || realB == "" {
+		return false
+	}
+	return realA == realB
+}
+
+// codexVariantRoots lists the sorted .codex-* directories under home, reusing
+// the previous scan while the home directory's mtime is unchanged.
+func codexVariantRoots(home string) []string {
+	fi, err := os.Stat(home)
+	if err != nil {
+		return nil
+	}
+	mod := fi.ModTime()
+	codexRootsCache.Lock()
+	if codexRootsCache.home == home && codexRootsCache.mod.Equal(mod) {
+		out := append([]string(nil), codexRootsCache.variants...)
+		codexRootsCache.Unlock()
+		return out
+	}
+	codexRootsCache.Unlock()
+
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), codexVariantPrefix) {
+			continue
+		}
+		full := filepath.Join(home, entry.Name())
+		info, err := os.Stat(full) // follow symlinks to variant directories
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	variants := make([]string, 0, len(names))
+	for _, name := range names {
+		variants = append(variants, filepath.Clean(filepath.Join(home, name)))
+	}
+	codexRootsCache.Lock()
+	codexRootsCache.home = home
+	codexRootsCache.mod = mod
+	codexRootsCache.variants = append([]string(nil), variants...)
+	codexRootsCache.Unlock()
+	return variants
+}
+
+func (s *Server) codexRoots() []string { return codexRoots(s.home) }
 
 func (s *Server) codexDaemonSock() string {
 	p := filepath.Join(s.codexHome(), "app-server-control", "app-server-control.sock")
@@ -430,21 +572,30 @@ func (s *Server) codexLoaded() (map[string]bool, error) {
 	return ids, nil
 }
 
+const codexTurnInProgress = "inProgress"
+
+func (c *codexRPC) runningTurnIDs(thread string) ([]string, error) {
+	var read struct {
+		Thread struct {
+			Turns []struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := c.call("thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &read); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, turn := range read.Thread.Turns {
+		if turn.Status == codexTurnInProgress {
+			ids = append(ids, turn.ID)
+		}
+	}
+	return ids, nil
+}
+
 func (s *Server) codexSend(ctx context.Context, thread, text string) error {
-	return s.codexDaemonSend(ctx, thread, text, false)
-}
-
-// codexBgSend continues a Codex App thread in the shared daemon when nothing
-// else runs it: the new App keeps its own app-server private, so this is the
-// way in. The App locks only the thread it has open; the daemon takes the
-// lock for the turn and lets go about a minute after it ends. Nobody is there
-// to approve, so the turn asks for none: what its sandbox won't allow fails,
-// and Codex says so.
-func (s *Server) codexBgSend(ctx context.Context, thread, text string) error {
-	return s.codexDaemonSend(ctx, thread, text, true)
-}
-
-func (s *Server) codexDaemonSend(ctx context.Context, thread, text string, idle bool) error {
 	sock := s.codexDaemonSock()
 	if sock == "" {
 		return errors.New("这台电脑上没有运行 Codex 后台")
@@ -458,44 +609,172 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text string, idle 
 	if err != nil {
 		return err
 	}
-	headless := idle && !ids[thread]
-	if !ids[thread] && !headless {
+	if !ids[thread] {
 		return errors.New("这个 Codex 会话没有在共享后台里运行，只能看")
 	}
 	if err := c.call("thread/resume", map[string]any{"threadId": thread, "excludeTurns": true}, nil); err != nil {
-		if strings.Contains(err.Error(), "active writer") || strings.Contains(err.Error(), "live local writer") {
-			return errors.New("这个对话正在 Codex 里打开着：在 Codex 里切到别的对话再发，或直接在 Codex 里说")
-		}
 		return err
 	}
-	var read struct {
-		Thread struct {
-			Turns []struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"turns"`
-		} `json:"thread"`
-	}
-	c.call("thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &read)
-	running := ""
-	for _, t := range read.Thread.Turns {
-		if t.Status == "inProgress" {
-			running = t.ID
-		}
+	turns, err := c.runningTurnIDs(thread)
+	if err != nil {
+		return err
 	}
 	input := []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
-	if running != "" {
-		return c.call("turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": running}, nil)
+	if len(turns) > 0 && turns[len(turns)-1] != "" {
+		return c.call("turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turns[len(turns)-1]}, nil)
 	}
-	if !headless {
-		return c.call("turn/start", map[string]any{"threadId": thread, "input": input}, nil)
+	return c.call("turn/start", map[string]any{"threadId": thread, "input": input}, nil)
+}
+
+const codexBgNote = "已发出：这一轮在 Codex 后台里跑，Codex App 不会实时显示；跑完后（本机的对话再等一分钟左右）在 Codex 里打开就能看到"
+
+var (
+	codexWakeApp = func(ctx context.Context, thread string) error {
+		if runtime.GOOS != "darwin" {
+			return errors.New("not darwin")
+		}
+		return exec.CommandContext(ctx, "open", "-g", "codex://threads/wake/"+thread).Run()
 	}
-	if err := c.call("turn/start", map[string]any{"threadId": thread, "input": input, "approvalPolicy": "never"}, nil); err != nil {
-		return err
+	codexWakeWait = 3 * time.Second
+)
+
+func (s *Server) codexThreadLocked(thread string) bool {
+	f, err := os.Open(filepath.Join(s.codexHome(), "thread-writer-locks", thread+".lock"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK)
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+func (c *codexRPC) queueHas(thread, id string) bool {
+	var page struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := c.call("thread/queue/list", map[string]any{"threadId": thread}, &page); err != nil {
+		return true
+	}
+	for _, item := range page.Data {
+		if item.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// codexQueueSend enqueues a message through the shared daemon so whichever
+// app-server holds the thread's writer lock picks it up (immediately when
+// idle, or after the active turn finishes) with live UI sync. For an unloaded
+// thread, wakeApp=true wakes the Codex desktop App on macOS first; wakeApp=false
+// (CLI threads) drains directly through the shared daemon without waking the App.
+func (s *Server) codexQueueSend(ctx context.Context, thread, text string, wakeApp bool) (string, error) {
+	sock := s.codexDaemonSock()
+	if sock == "" {
+		return "", errors.New("这台电脑上没有运行 Codex 后台")
+	}
+	c, err := dialCodex(ctx, sock)
+	if err != nil {
+		return "", err
+	}
+	defer c.close()
+	var added struct {
+		QueuedSubmission struct {
+			ID string `json:"id"`
+		} `json:"queuedSubmission"`
+	}
+	input := []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
+	if err := c.call("thread/queue/add", map[string]any{
+		"threadId":            thread,
+		"clientUserMessageId": uuid4(),
+		"input":               input,
+	}, &added); err != nil {
+		return "", err
+	}
+	if s.codexThreadLocked(thread) {
+		forgetDesktopRows()
+		return "", nil
+	}
+	if wakeApp && codexWakeApp(ctx, thread) == nil {
+		for deadline := time.Now().Add(codexWakeWait); time.Now().Before(deadline) && ctx.Err() == nil; {
+			if s.codexThreadLocked(thread) || (added.QueuedSubmission.ID != "" && !c.queueHas(thread, added.QueuedSubmission.ID)) {
+				forgetDesktopRows()
+				return "", nil
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	if err := c.call("thread/resume", map[string]any{"threadId": thread, "excludeTurns": true, "approvalPolicy": "never"}, nil); err != nil {
+		if strings.Contains(err.Error(), "active writer") || strings.Contains(err.Error(), "live local writer") {
+			forgetDesktopRows()
+			return "", nil
+		}
+		return "", err
+	}
+	if added.QueuedSubmission.ID != "" {
+		c.call("thread/queue/start", map[string]any{"threadId": thread, "queuedSubmissionId": added.QueuedSubmission.ID}, nil)
 	}
 	// Let go, so the daemon closes the thread (and its lock) once it is idle.
 	c.call("thread/unsubscribe", map[string]any{"threadId": thread}, nil)
-	return nil
+	forgetDesktopRows()
+	if !wakeApp {
+		return "", nil
+	}
+	return codexBgNote, nil
+}
+
+// codexEffortSend starts a turn on the shared daemon with an explicit
+// reasoning effort (does not touch ~/.codex/config.toml). Because
+// thread/queue/add and turn/steer do not take effort, an in-progress turn
+// returns 409 so the caller knows to wait until it finishes.
+func (s *Server) codexEffortSend(ctx context.Context, thread, text, effort string) (int, error) {
+	sock := s.codexDaemonSock()
+	if sock == "" {
+		return 0, errors.New("这台电脑上没有运行 Codex 后台")
+	}
+	c, err := dialCodex(ctx, sock)
+	if err != nil {
+		return 0, err
+	}
+	defer c.close()
+	ids, err := c.loaded()
+	if err != nil {
+		return 0, err
+	}
+	loaded := ids[thread]
+	input := []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
+	if loaded {
+		if err := c.call("thread/resume", map[string]any{"threadId": thread, "excludeTurns": true}, nil); err != nil {
+			return 0, err
+		}
+		turns, err := c.runningTurnIDs(thread)
+		if err != nil {
+			return 0, err
+		}
+		if len(turns) > 0 {
+			return 409, errors.New("这个 Codex 会话正在运行，等当前这轮结束后再按指定思考强度发送")
+		}
+		if err := c.call("turn/start", map[string]any{"threadId": thread, "input": input, "effort": effort}, nil); err != nil {
+			return 0, err
+		}
+		forgetDesktopRows()
+		return 0, nil
+	}
+	if err := c.call("thread/resume", map[string]any{"threadId": thread, "excludeTurns": true, "approvalPolicy": "never"}, nil); err != nil {
+		return 0, err
+	}
+	if err := c.call("turn/start", map[string]any{"threadId": thread, "input": input, "effort": effort}, nil); err != nil {
+		c.call("thread/unsubscribe", map[string]any{"threadId": thread}, nil)
+		return 0, err
+	}
+	c.call("thread/unsubscribe", map[string]any{"threadId": thread}, nil)
+	forgetDesktopRows()
+	return 0, nil
 }
 
 // codexInterrupt stops the turn a Codex thread is running in the shared
@@ -514,21 +793,12 @@ func (s *Server) codexInterrupt(ctx context.Context, thread string) error {
 	if ids, err := c.loaded(); err != nil || !ids[thread] {
 		return err
 	}
-	var read struct {
-		Thread struct {
-			Turns []struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"turns"`
-		} `json:"thread"`
-	}
-	if err := c.call("thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &read); err != nil {
+	turns, err := c.runningTurnIDs(thread)
+	if err != nil {
 		return err
 	}
-	for _, t := range read.Thread.Turns {
-		if t.Status == "inProgress" {
-			return c.call("turn/interrupt", map[string]any{"threadId": thread, "turnId": t.ID}, nil)
-		}
+	if len(turns) > 0 {
+		return c.call("turn/interrupt", map[string]any{"threadId": thread, "turnId": turns[0]}, nil)
 	}
 	return nil
 }
@@ -558,26 +828,22 @@ func (s *Server) stopCodexTurn(ctx context.Context, machine, thread string) erro
 	if err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]any{"thread": thread})
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://node/api/codex/interrupt", bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return fmt.Errorf("interrupt: %s %s", resp.Status, msg)
-	}
-	return nil
+	in := map[string]string{"thread": thread}
+	return nodeJSONWithStatusError(ctx, c, http.MethodPost, "/api/codex/interrupt", in, nil, func(resp *http.Response) error {
+		return fmt.Errorf("interrupt: %s %s", resp.Status, nodeErrorBody(resp, 500))
+	})
 }
 
 // ---------------------------------------------------------------- HTTP
 
+// heldNote: a Claude in bypass mode holds a message from outside for a
+// confirmation only its own terminal shows; a herdr pane's shows here too.
+const heldNote = "已送到，但被这个会话扣住了：它开着跳过权限（bypass）模式，Claude 会先扣下外来消息等你确认，过一阵作废。要让它照做，在电脑上直接确认或对它说；也可以点「在 herdr 里接管」，之后切到「屏幕」模式就能在这里确认"
+
 func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text string `json:"text"`
+		Text   string `json:"text"`
+		Effort string `json:"effort"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -587,8 +853,9 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "空消息"})
 		return
 	}
-	if strings.HasPrefix(text, "/") {
-		writeJSON(w, 400, map[string]any{"error": "斜杠命令只能在那台电脑上输入"})
+	effort := strings.TrimSpace(body.Effort)
+	if effort != "" && !modelNameRe.MatchString(effort) {
+		writeJSON(w, 400, map[string]any{"error": "思考强度参数不合法"})
 		return
 	}
 	e := s.externalByID(r.PathValue("id"))
@@ -600,10 +867,30 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]any{"error": e.ReadOnly})
 		return
 	}
+	if strings.HasPrefix(text, "/") {
+		writeJSON(w, 400, map[string]any{"error": "斜杠命令只能在那台电脑上输入"})
+		return
+	}
+	if e.SendVia == "headless" {
+		if status, err := s.sendHeadless(r.Context(), e, text, effort); err != nil {
+			if status != 0 {
+				writeJSON(w, status, map[string]any{"error": err.Error()})
+				return
+			}
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	switch e.Kind {
 	case "claude":
+		if effort != "" {
+			writeJSON(w, 409, map[string]any{"error": "这个 Claude 活会话仅通过收件箱接入，请在它的终端切换思考强度"})
+			return
+		}
 		reg := e.reg
 		var offset int64
 		if fi, err := os.Stat(e.path); err == nil {
@@ -614,27 +901,57 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e.path != "" && !peerTaken(e.path, offset, text, 6*time.Second) {
-			writeJSON(w, 202, map[string]any{"ok": true, "note": "已送到，但被这个会话扣住了：它开着跳过权限（bypass）模式，Claude 会先扣下外来消息，过一阵作废。要让它照做，在电脑上直接对它说"})
+			writeJSON(w, 202, map[string]any{"ok": true, "note": heldNote})
 			return
 		}
 	case "codex":
-		send := s.codexSend
-		switch e.via {
-		case "app":
-			send = s.codexAppSend
-		case "bg":
-			send = s.codexBgSend
+		if effort != "" {
+			if e.SendVia == "app" {
+				if err := s.codexAppSend(ctx, e.Session, text, effort); err != nil {
+					fail(w, err)
+					return
+				}
+				break
+			}
+			if status, err := s.codexEffortSend(ctx, e.Session, text, effort); err != nil {
+				if status != 0 {
+					writeJSON(w, status, map[string]any{"error": err.Error()})
+					return
+				}
+				fail(w, err)
+				return
+			}
+			break
 		}
-		if err := send(ctx, e.Session, text); err != nil {
+		if e.SendVia == "queue" || e.SendVia == "queue-cli" {
+			note, err := s.codexQueueSend(ctx, e.Session, text, e.SendVia == "queue")
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if note != "" {
+				writeJSON(w, 200, map[string]any{"ok": true, "note": note})
+				return
+			}
+			break
+		}
+		if e.SendVia == "app" {
+			if err := s.codexAppSend(ctx, e.Session, text, ""); err != nil {
+				fail(w, err)
+				return
+			}
+			break
+		}
+		if err := s.codexSend(ctx, e.Session, text); err != nil {
 			fail(w, err)
 			return
 		}
-		if e.via == "bg" {
-			writeJSON(w, 200, map[string]any{"ok": true, "note": "已发出：这一轮在 Codex 后台里跑，Codex App 不会实时显示；跑完后（本机的对话再等一分钟左右）在 Codex 里打开就能看到"})
+	case "agy":
+		if effort != "" {
+			writeJSON(w, 409, map[string]any{"error": "Antigravity 桌面版不支持从这里改思考强度"})
 			return
 		}
-	case "agy":
-		if e.via != "app" {
+		if e.SendVia != "app" {
 			writeJSON(w, 409, map[string]any{"error": "这个 Antigravity 会话还不能从这里发消息"})
 			return
 		}
@@ -647,4 +964,17 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) stopExternal(w http.ResponseWriter, r *http.Request) {
+	e := s.viewableByID(r.PathValue("id"))
+	if e == nil {
+		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
+		return
+	}
+	stopped := e.Session != "" && s.headless.stop(e.Session)
+	if stopped {
+		forgetExternal()
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "stopped": stopped})
 }

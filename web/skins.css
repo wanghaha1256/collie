@@ -1,0 +1,225 @@
+/* Skins: each one overrides the variables at the top of app.css, for both
+   themes. Mode-independent values go on :root[data-skin], colors on
+   [data-theme="light"] and [data-theme="dark"] so neither leaks into the
+   other. 默认 has no block here. */
+
+/* Inter (SIL OFL, web/fonts/Inter-LICENSE.txt), Latin subset with the wght
+   axis. Only downloaded when a skin uses it; index.html preloads it then. */
+@font-face {
+  font-family: "Inter Variable";
+  src: local("Inter Variable"), url("fonts/InterVariable-latin.woff2") format("woff2");
+  font-weight: 100 900; font-style: normal; font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2190-2199, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* Skins never synthesize their own bold. */
+:where(:root[data-skin]) :is(b, strong) { font-weight: var(--fw-bold); }
+
+.skin-swatch.default { background: linear-gradient(135deg, #ffffff 50%, #111111 50%); }
+
+/* Apply each skin's light and dark palette to the workbench's custom roles. */
+:root[data-skin][data-theme] {
+  --wb-rail: var(--bg-2);
+  --wb-accent: var(--info);
+  --wb-accent-ink: var(--info);
+  --wb-timeline-accent: var(--attn);
+  --wb-timeline-ink: var(--attn);
+  --wb-triage-bg: var(--bg);
+  --wb-triage-accent: var(--ok);
+  --wb-triage-accent-ink: color-mix(in srgb, var(--ok) 80%, var(--fg));
+}
+
+/* ─── Codex: quiet gray with ink buttons, pill controls, a floating composer
+   and soft user bubbles; color only for status. */
+:root[data-skin="codex"] {
+  --round: 1.25;
+  /* System UI font with its own family first where installed; no font files. */
+  --sans: "OpenAI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", "MesloLGS NF", "Symbols Nerd Font Mono", monospace;
+  /* 12 / 13 / 14 scale, body weight 430, relaxed 1.625 reading rhythm,
+     no tracking, 16px icons with a light stroke. */
+  --fs-micro: 11px; --fs-tiny: 12px; --fs-small: 12px; --fs-meta: 13px; --fs-body: 14px;
+  --fs-lead: 16px; --fs-title: 18px; --fs-msg: 14px; --fs-msg-m: 14px;
+  --fs-page: var(--fs-meta); --fw-page: var(--fw-medium); --fs-row-title: var(--fs-meta); --fs-row-desc: var(--fs-meta);
+  --fs-item: var(--fs-meta); --fw-item: var(--fw-normal);
+  --fs-group: var(--fs-body); --fw-group: var(--fw-medium); --tt-group: none; --fs-proj: var(--fs-body);
+  --fs-card-h: var(--fs-body); --fw-card-h: var(--fw-medium);
+  /* Ink by role: titles and body in full ink, explanations in secondary
+     (65%), only metadata, section titles and quiet icons in tertiary. */
+  --t-secondary: var(--fg-2); --t-desc: var(--fg-2); --t-meta: var(--fg-3);
+  --t-group: var(--fg-3); --t-proj: var(--fg-3); --t-icon: var(--fg-3); --t-hint: var(--fg-3);
+  --t-empty: var(--fg-3);
+  --marker: var(--fg-2);
+  --fw-normal: 430; --fw-medium: 500; --fw-strong: 600; --fw-bold: 600;
+  --lh-ui: 1.5; --lh-msg: 1.625; --lh-code: 1.65;
+  --ls-ui: 0; --ls-title: 0; --ls-caps: 0;
+  --icon: 16px; --stroke: 1.1;
+  --btn-h: 32px; --btn-px: 12px; --btn-fs: var(--fs-meta); --btn-fw: var(--fw-normal);
+  --seg-h: 32px; --seg-px: 10px; --input-h: 32px;
+  --row-py: 5px; --row-px: 8px; --card-py: 8px; --card-px: 16px;
+  --bubble-py: 8px; --bubble-px: 12px;
+  --side-w: 275px; --col: 768px;
+  --btn-radius: 999px;
+  --seg-radius: 999px;
+  --user-bg: color-mix(in oklab, var(--fg) 5%, transparent);
+  --user-fg: var(--fg);
+  --user-radius: 16px;
+  --composer-line: var(--line);
+  --composer-focus: var(--line);
+  --sel-bg: var(--bg-3);
+  --sel-ring: none;
+}
+:root[data-skin="codex"][data-theme="light"] {
+  --bg: #ffffff; --bg-2: #f6f6f6; --bg-3: #eaeaea;
+  --line: #ededee; --line-2: #dcdcdd;
+  --fg: #1a1c1f; --fg-2: #4d4e51; --fg-3: #606164; --fg-4: #7e7f83;
+  --accent: #1a1c1f; --on-accent: #ffffff;
+  --attn: #a3400b; --attn-soft: #fff5f0; --on-attn: #ffffff;
+  --ok: #007a30; --info: #0b62c4; --danger: #ba2623; --pin: var(--pin-accent); --toast-act: #83c3ff;
+  --term-bg: #ffffff; --term-fg: #1a1c1f;
+  --code-bg: #f4f4f4; --code-fg: #1a1c1f; --code-ln: #8e8f90;
+  --hl-c: #4f4f4f; --hl-k: #ab4f7a; --hl-fn: #1f4e94; --hl-ty: #643cae; --hl-s: #2c6732;
+  --hl-n: #ac4f23; --hl-pr: #8f6420; --hl-m: #1f4e94; --hl-add: #008635; --hl-del: #ba2623;
+  --shadow-sm: 0 1px 2px -1px rgba(0,0,0,.08);
+  --shadow: 0 0 0 .5px rgba(26,28,31,.117), 0 3px 7.5px rgba(0,0,0,.04), 0 0 20px rgba(0,0,0,.05);
+  --shadow-pop: 0 0 0 .5px rgba(26,28,31,.117), 0 2px 8px rgba(0,0,0,.06);
+  --shadow-lg: 0 0 0 .5px rgba(26,28,31,.078), 0 8px 16px -4px rgba(0,0,0,.12);
+  --composer-shadow: 0 2px 8px rgba(0,0,0,.05), 0 4px 40px 4px rgba(0,0,0,.03);
+}
+:root[data-skin="codex"][data-theme="dark"] {
+  --bg: #181818; --bg-2: #141414; --bg-3: #262626;
+  --line: #2b2b2b; --line-2: #3c3c3c;
+  --fg: #dfdfdf; --fg-2: #b0b0b0; --fg-3: #969696; --fg-4: #717171;
+  --accent: #dfdfdf; --on-accent: #1d1d1d;
+  --attn: #ff8549; --attn-soft: #38271f; --on-attn: #181818;
+  --ok: #40c977; --info: #83c3ff; --danger: #ff6662; --pin: var(--pin-accent); --toast-act: #0956ad;
+  --term-bg: #181818; --term-fg: #dfdfdf;
+  --code-bg: #242424; --code-fg: #dfdfdf; --code-ln: #8b8b8b;
+  --hl-c: #9a9a9a; --hl-k: #f8a6c8; --hl-fn: #63a8f8; --hl-ty: #b897f4; --hl-s: #83d197;
+  --hl-n: #f1a275; --hl-pr: #f9dc78; --hl-m: #63a8f8; --hl-add: #40c977; --hl-del: #fa423e;
+  --shadow-sm: 0 1px 2px -1px rgba(0,0,0,.2);
+  --shadow: 0 0 0 .5px rgba(255,255,255,.156), 0 3px 7.5px rgba(0,0,0,.2), 0 0 20px rgba(0,0,0,.2);
+  --shadow-pop: 0 0 0 .5px rgba(255,255,255,.12), 0 3px 12px rgba(0,0,0,.4);
+  --shadow-lg: 0 0 0 .5px rgba(255,255,255,.084), 0 8px 16px -4px rgba(0,0,0,.36);
+  --composer-shadow: 0 3px 10px rgba(0,0,0,.3);
+}
+.skin-swatch.codex { background: linear-gradient(135deg, #f6f6f6 50%, #181818 50%); }
+
+/* ─── Linear: cool graphite with one indigo accent, tight corners, dense. */
+:root[data-skin="linear"] {
+  --round: .75;
+  --sans: "Inter Variable", "SF Pro Display", -apple-system, BlinkMacSystemFont, system-ui, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+  --mono: "Berkeley Mono", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, "MesloLGS NF", "Symbols Nerd Font Mono", monospace;
+  --font-features: "cv01", "ss03";
+  /* Caption 13, Label 12, Micro 11, Tiny 10. Emphasis is 500 rather than 510:
+     above 500 the Chinese fallback snaps to semibold. */
+  --fs-micro: 10px; --fs-tiny: 11px; --fs-small: 12px; --fs-meta: 13px; --fs-body: 14px;
+  --fs-lead: 16px; --fs-title: 20px; --fs-msg: 15px; --fs-msg-m: 15px;
+  --fw-normal: 400; --fw-medium: 500; --fw-strong: 590; --fw-bold: 590;
+  --lh-ui: 1.5; --lh-msg: 1.6; --lh-code: 1.5;
+  --ls-ui: -.01em; --ls-title: -.012em; --ls-caps: 0;
+  --icon: 16px; --stroke: .95;
+  --btn-h: 30px; --btn-px: 12px; --btn-fs: var(--fs-small); --btn-fw: var(--fw-medium);
+  --seg-h: 30px; --seg-px: 10px; --input-h: 32px;
+  --row-py: 7px; --row-px: 8px; --card-py: 11px; --card-px: 16px;
+  --bubble-py: 8px; --bubble-px: 12px;
+  --btn-radius: 6px;
+  --user-bg: var(--bg-3);
+  --user-fg: var(--fg);
+  --user-radius: calc(12px * var(--round));
+  --sel-bg: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+  --sel-ring: none;
+}
+:root[data-skin="linear"][data-theme="light"] {
+  --bg: #fdfdfe; --bg-2: #f2f3f8; --bg-3: #e6e8f0;
+  --line: #e2e5ec; --line-2: #ccd2de;
+  --fg: #16171a; --fg-2: #4a515d; --fg-3: #5c6270; --fg-4: #7b818c;
+  --accent: #5561cc; --on-accent: #ffffff;
+  --c-cpu: #5561cc; --c-mem: #19803d; --c-rx: #c2410c; --c-tx: #0e6fa8;
+  --attn: #ad3a0b; --attn-soft: #fdf1e7; --on-attn: #ffffff;
+  --ok: #16733a; --info: #4b56c0; --danger: #bf2a2a; --pin: #5a6270; --toast-act: #8f98ff;
+  --term-bg: #f8f9fb; --term-fg: #1d1f23;
+  --code-bg: #f8f9fb; --code-fg: #1d1f23; --code-ln: #8f949c;
+  --hl-c: #6e737c; --hl-k: #6d28d9; --hl-fn: #4338ca; --hl-ty: #0e6fa8; --hl-s: #1a7a3c;
+  --hl-n: #b45309; --hl-pr: #3b5bdb; --hl-m: #9a5b00; --hl-add: #1a7a3c; --hl-del: #c62828;
+  --shadow-sm: 0 1px 2px rgba(16,18,24,.05);
+  --shadow: 0 0 0 1px rgba(16,18,24,.03), 0 4px 12px rgba(16,18,24,.07);
+  --shadow-pop: 0 2px 8px rgba(16,18,24,.08), 0 1px 2px rgba(16,18,24,.04);
+  --shadow-lg: 0 2px 6px rgba(16,18,24,.06), 0 16px 40px rgba(16,18,24,.12);
+}
+:root[data-skin="linear"][data-theme="dark"] {
+  --bg: #0f1014; --bg-2: #090a0d; --bg-3: #1c1d24;
+  --line: #22242c; --line-2: #343743;
+  --fg: #f7f8f8; --fg-2: #b4bcc8; --fg-3: #8f949e; --fg-4: #666a74;
+  --accent: #5e6ad2; --on-accent: #ffffff;
+  --c-cpu: #8b95f0; --c-mem: #4cb782; --c-rx: #f2994a; --c-tx: #7dd3fc;
+  --attn: #f2994a; --attn-soft: #22180e; --on-attn: #08090a;
+  --ok: #4cb782; --info: #8f98ff; --danger: #eb5757; --pin: #8a93a3; --toast-act: #4b56c0;
+  --term-bg: #0c0d10; --term-fg: #e2e4e7;
+  --code-bg: #13141a; --code-fg: #e2e4e7; --code-ln: #565a61;
+  --hl-c: #7a7f88; --hl-k: #b4a0ff; --hl-fn: #82aaff; --hl-ty: #7dd3fc; --hl-s: #9ece6a;
+  --hl-n: #f2994a; --hl-pr: #a5b4fc; --hl-m: #e0af68; --hl-add: #4cb782; --hl-del: #ff8a8a;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,.5);
+  --shadow: 0 0 0 1px rgba(255,255,255,.05), 0 8px 24px rgba(0,0,0,.5);
+  --shadow-pop: 0 0 0 1px rgba(255,255,255,.05), 0 3px 12px rgba(0,0,0,.5);
+  --shadow-lg: 0 0 0 1px rgba(255,255,255,.06), 0 18px 48px rgba(0,0,0,.6);
+}
+.skin-swatch.linear { background: linear-gradient(135deg, #f4f5f8 50%, #5e6ad2 50%); }
+
+/* ─── Kami: warm paper and ink blue, soft contrast, rounder; for long reading. */
+:root[data-skin="kami"] {
+  --round: .85;
+  /* Serif only: the same family for text and labels; Chinese stack first. */
+  --sans: "TsangerJinKai02", "Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", "Songti SC", "STSong", Charter, Georgia, serif;
+  --mono: "JetBrains Mono", "SF Mono", "Fira Code", Consolas, Monaco, "MesloLGS NF", "Symbols Nerd Font Mono", "Source Han Serif SC", "Songti SC", monospace;
+  /* Body 14 with .35px CN tracking, dense 13, caption and label 12 at 500;
+     only weights 400 and 500, no italic, en-dash bullets in ink. */
+  --fs-micro: 11px; --fs-tiny: 11.5px; --fs-small: 12px; --fs-meta: 13px; --fs-body: 14px;
+  --fs-lead: 17px; --fs-title: 22px; --fs-msg: 15px; --fs-msg-m: 15.5px;
+  --fs-page: var(--fs-lead); --fw-page: var(--fw-medium);
+  --fw-normal: 400; --fw-medium: 500; --fw-strong: 500; --fw-bold: 500;
+  --lh-ui: 1.45; --lh-msg: 1.55; --lh-code: 1.55;
+  --ls-ui: .35px; --ls-title: 0; --ls-caps: .4px;
+  --em-style: normal; --bullet: "\2013  "; --marker: var(--accent);
+  --btn-radius: 8px; --btn-h: 32px; --btn-px: 14px; --btn-fs: var(--fs-small); --btn-ls: .4px;
+  --seg-h: 32px; --seg-px: 12px; --input-h: 34px;
+  --row-py: 9px; --row-px: 10px; --card-py: 14px; --card-px: 20px;
+  --bubble-py: 10px; --bubble-px: 16px;
+  --sel-bg: var(--bg-3);
+  --sel-ring: none;
+}
+:root[data-skin="kami"][data-theme="light"] {
+  --bg: #faf9f5; --bg-2: #f5f4ed; --bg-3: #e8e6dc;
+  --line: #e5e3d8; --line-2: #d1cfc5;
+  --fg: #141413; --fg-2: #504e49; --fg-3: #64625b; --fg-4: #7f7d75;
+  --accent: #1b365d; --on-accent: #faf9f5;
+  --c-cpu: #2d5a8a; --c-mem: #2f7d4f; --c-rx: #a84d08; --c-tx: #8c2f5b;
+  --attn: #964406; --attn-soft: #f8eedf; --on-attn: #faf9f5;
+  --ok: #276a42; --info: #1b365d; --danger: #b53333; --pin: #5e5d59; --toast-act: #93b8de;
+  --term-bg: #f3f1e9; --term-fg: #1f1e1c;
+  --code-bg: #f3f1e9; --code-fg: #1f1e1c; --code-ln: #959288;
+  --hl-c: #716e65; --hl-k: #8c2f5b; --hl-fn: #1f4e8c; --hl-ty: #2d6a6a; --hl-s: #4d6b1f;
+  --hl-n: #a4500f; --hl-pr: #2d5a8a; --hl-m: #8a5a12; --hl-add: #3b6d1f; --hl-del: #b53333;
+  --shadow-sm: none;
+  --shadow: 0 4px 24px rgba(20,20,19,.05);
+  --shadow-pop: 0 4px 24px rgba(20,20,19,.08);
+  --shadow-lg: 0 4px 24px rgba(20,20,19,.10);
+}
+:root[data-skin="kami"][data-theme="dark"] {
+  --bg: #1b1a17; --bg-2: #22201c; --bg-3: #36332d;
+  --line: #312e28; --line-2: #45413a;
+  --fg: #ede9df; --fg-2: #cdc8bc; --fg-3: #b0ab9f; --fg-4: #8f8a7f;
+  --accent: #3a6ea5; --on-accent: #faf9f5;
+  --user-bg: #2c3e57; --user-fg: #ede9df;
+  --c-cpu: #7fa7d6; --c-mem: #7fb77e; --c-rx: #e39b4b; --c-tx: #d98aa6;
+  --attn: #e39b4b; --attn-soft: #2a2114; --on-attn: #141413;
+  --ok: #7fb77e; --info: #93b8de; --danger: #f08a7c; --pin: #a8a69d; --toast-act: #1b365d;
+  --term-bg: #161512; --term-fg: #e8e6dc;
+  --code-bg: #22201c; --code-fg: #e8e6dc; --code-ln: #6b675f;
+  --hl-c: #87867f; --hl-k: #d98aa6; --hl-fn: #9fbbe0; --hl-ty: #8cc5c0; --hl-s: #a9c58a;
+  --hl-n: #e0a96d; --hl-pr: #a9c1dd; --hl-m: #d8b56a; --hl-add: #a9c58a; --hl-del: #ef8b80;
+  --shadow-sm: none;
+  --shadow: 0 4px 24px rgba(0,0,0,.35);
+  --shadow-pop: 0 4px 24px rgba(0,0,0,.45);
+  --shadow-lg: 0 4px 24px rgba(0,0,0,.55);
+}
+.skin-swatch.kami { background: linear-gradient(135deg, #f5f4ed 50%, #1b365d 50%); }

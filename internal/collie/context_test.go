@@ -19,11 +19,25 @@ func TestContextUsage(t *testing.T) {
 		t.Fatalf("claude: %+v", u)
 	}
 	cx := filepath.Join(dir, "x.jsonl")
-	os.WriteFile(cx, []byte(`{"type":"event_msg","payload":{"type":"token_count","info":null}}
+	os.WriteFile(cx, []byte(`{"type":"turn_context","payload":{"cwd":"/x","model":"gpt-6.2-sol","effort":"medium"}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":21500,"total_tokens":21619},"model_context_window":475000}}}
 `), 0o600)
-	if u := contextUsage(cx, "codex", 0); u.Used != 21619 || u.Window != 475000 || u.Pct() != 4 {
+	if u := contextUsage(cx, "codex", 0); u.Used != 21619 || u.Window != 475000 || u.Pct() != 4 || u.Model != "gpt-6.2-sol" || u.Effort != "medium" {
 		t.Fatalf("codex: %+v", u)
+	}
+}
+
+func TestClaudeContextKeepsConfirmedEffort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	body := `{"type":"user","message":{"content":"<local-command-stdout>Set effort level to high (this session only)</local-command-stdout>"}}
+{"type":"assistant","message":{"model":"sonnet","usage":{"input_tokens":123}}}
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if u := contextUsage(path, "claude", 0); u.Effort != "high" || u.Model != "sonnet" || u.Used != 123 {
+		t.Fatalf("usage after reply without effort: %+v", u)
 	}
 }
 
@@ -50,6 +64,71 @@ func TestReplyLen(t *testing.T) {
 	s.migrateReply()
 	if s.ReplyChars != 200 {
 		t.Fatalf("default = %d", s.ReplyChars)
+	}
+}
+
+func TestReplyLenRichContent(t *testing.T) {
+	body := strings.Repeat("long detail ", 110)
+	for _, block := range []struct{ info, source string }{
+		{"kpi", "Path \\| branch | 12/12 | " + body + "\n\n|"},
+		{"timeline", "done | " + body + "\\| logs\n\nrun\x00ning | Verify\nfailed | Retry\npending | Rollout"},
+		{"mermaid Rollout", "%% @note A Start here\nflowchart TD\nA[" + body + "] --> B"},
+		{"mermaid Data model", "erDiagram\nHUB ||--o{ NODE : connects"},
+		{"mermaid Types", "classDiagram\nHub --> Node"},
+		{"mermaid Release", "gantt\ndateFormat YYYY-MM-DD\nRelease : 2026-11-01, 1d"},
+		{"mermaid Ratios", "pie\n\"Hub\" : 70\n\"Node\" : 30"},
+		{"svg", "<svg><text>" + body + "</text></svg>"},
+		{"html-card", "<p>" + body + "</p>"},
+		{"language-HTML CARD", "<p>" + body + "</p>"},
+		{"HTML Preview", "<p>" + body + "</p>"},
+	} {
+		t.Run(block.info, func(t *testing.T) {
+			if got := replyLen("已通过\n```" + block.info + "\n" + block.source + "\n```\nNext step"); got != 5 {
+				t.Fatalf("replyLen = %d, want 5", got)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, input, visible string }{
+		{"long tilde fence", "Before\r\n~~~~html-card Title\r\n~~~\r\n~~~~ ~\r\nhidden\r\n~~~~~\r\nAfter", "Before After"},
+		{"nested fold", "Before\n<details>\n<summary>Outer title</summary>\n<details><summary>Hidden title</summary>\n" + body + "\n</details>\nMore detail\n</details>\nAfter", "Before Outer title After"},
+		{"open fold", "<details open>\n<summary>Visible title</summary>\nVisible body\n</details>", "Visible title Visible body"},
+		{"styled summary after a blank", "<details>\n\n<summary>*Styled* title</summary>\n" + body + "\n</details>", "*Styled* title"},
+		{"default summary", "<details>\n" + body + "\n</details>", ""},
+		{"inline collapsed", "<details><summary>Title</summary>" + body + "</details>", "Title"},
+		{"inline open on next line", "<details open>\n<summary>Title</summary>Visible body</details>", "Title Visible body"},
+		{"inline malformed", "<details><summary id=x>Title</summary>" + body + "</details>", "<details><summary id=x>Title</summary>" + body + "</details>"},
+		{"ordinary fence", "````markdown\n```svg\n<details>\n<summary>Literal syntax</summary>\nShow this\n</details>\n```\n````", "````markdown ```svg <details> <summary>Literal syntax</summary> Show this </details> ``` ````"},
+		{"unclosed fold", "<details>\n<summary>Title</summary>\nVisible body", "<details> <summary>Title</summary> Visible body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := replyLen(tc.input), len(strings.Fields(tc.visible)); got != want {
+				t.Fatalf("replyLen = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestReplyLenCountsRichFenceFallback(t *testing.T) {
+	body := strings.Repeat("long detail ", 110)
+	for _, tc := range []struct{ name, input string }{
+		{"unclosed KPI", "```kpi\nP95 | " + body},
+		{"unclosed SVG", "~~~svg\n<svg>" + body + "</svg>"},
+		{"KPI with outer pipes", "```kpi\nP95 | 14ms\n| P95 | 14ms | " + body + " |\n```"},
+		{"KPI with no separator", "```kpi\nP95 \\| " + body + "\n```"},
+		{"timeline with third field", "```timeline\ndone | Verify | " + body + "\n```"},
+		{"timeline with uppercase status", "```timeline\nDone | " + body + "\n```"},
+		{"timeline with missing step", "```timeline\ndone | " + body + "\nrunning | \n```"},
+		{"empty rich body", "```html-card\n\t\uFEFF\n```"},
+		{"invalid SVG", "```svg\n<svg><text>" + body + "</svg>\n```"},
+		{"invalid Mermaid", "```mermaid\n" + body + "\n```"},
+		{"Mermaid config directive", "```mermaid\nflowchart TD\n%%{init: {}}%%\nA[" + body + "] --> B\n```"},
+		{"oversize visual source", "```html-card\n" + strings.Repeat("word ", 20001) + "\n```"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := replyLen(tc.input), len(strings.Fields(tc.input)); got != want {
+				t.Fatalf("replyLen = %d, want %d", got, want)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -18,12 +21,42 @@ const defaultLocalUI = "127.0.0.1:17788"
 // nodeUI is this node's local UI address, told to the hub when connecting.
 var nodeUI string
 
+func nodeUIPath() string { return filepath.Join(collieDir(), "node-ui") }
+
+func publishNodeUI(hub, local string) {
+	if local == "" {
+		if err := os.Remove(nodeUIPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove node UI address: %v", err)
+		}
+		return
+	}
+	if err := os.WriteFile(nodeUIPath(), []byte(hub+"\n"+local), 0o600); err != nil {
+		log.Printf("publish node UI address: %v", err)
+	}
+}
+
+func localNodeProxy(hub string) string {
+	b, err := os.ReadFile(nodeUIPath())
+	target, local, found := strings.Cut(string(b), "\n")
+	if err != nil || !found || target != hub {
+		return ""
+	}
+	u, err := url.Parse(local)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" {
+		return ""
+	}
+	return local
+}
+
 // startLocalUI makes the hub's web UI available at http://127.0.0.1:<port> on
 // this computer, and returns that address ("" if it isn't serving). Browsers
 // treat 127.0.0.1 as a secure origin, so Chrome offers "Install Collie" (a
 // Dock app) and notifications work, which they don't on the hub's plain-HTTP
 // LAN address. Each browser still signs in on its own; this only forwards.
-func startLocalUI(ctx context.Context, addr, hub string) string {
+//
+// /direct/… is not forwarded: it is this node's own terminal routes, for a
+// browser on this computer (see direct.go).
+func startLocalUI(ctx context.Context, addr, hub string, srv *Server, api http.Handler) string {
 	if addr == "" || addr == "off" {
 		return ""
 	}
@@ -55,7 +88,31 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 	port := ln.Addr().(*net.TCPAddr).Port
 	local := fmt.Sprintf("http://127.0.0.1:%d", port)
 	log.Printf("本机界面：%s （转发到 %s；在 Chrome 里可以安装成 app）", local, hub)
-	hs := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	mux := http.NewServeMux()
+	mux.Handle("/", proxy)
+	mux.Handle("/direct/", srv.directHandler(hub, local, api))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, previewPrefix) {
+			// The hub validates the unnormalized capability path.
+			token, rel := splitPreviewPath(r.URL.EscapedPath())
+			origin := parsePreviewOrigin("http://" + r.Host)
+			if token != "" && isHTMLPath(rel) && origin != "" {
+				reader := *proxy
+				reader.ModifyResponse = func(resp *http.Response) error {
+					if resp.StatusCode == http.StatusOK {
+						rebaseLocalPreview(resp.Header, origin, previewPrefix+token+"/")
+					}
+					return nil
+				}
+				reader.ServeHTTP(w, r)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	hs := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -68,6 +125,26 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 		}
 	}()
 	return local
+}
+
+// Only rebase Collie's generated policy, leaving any other proxy policy
+// in place. The hub still checks the lease against its own origin.
+func rebaseLocalPreview(h http.Header, origin, scope string) {
+	policies := h.Values("Content-Security-Policy")
+	for i, csp := range policies {
+		_, prefix, _ := strings.Cut(csp, "; base-uri ")
+		upstream, ok := strings.CutSuffix(prefix, scope)
+		if !ok || parsePreviewOrigin(upstream) == "" || csp != previewPolicy(prefix) {
+			continue
+		}
+		policies[i] = previewPolicy(origin + scope)
+		allows := h.Values("Connection-Allowlist")
+		for j, allow := range allows {
+			if allow == previewConnectionPolicy(prefix) {
+				allows[j] = previewConnectionPolicy(origin + scope)
+			}
+		}
+	}
 }
 
 // localApp: if the browser asking runs on a computer with a local UI (a node

@@ -1,0 +1,55 @@
+# Worker（Collie 派出的 agent）的坑
+
+## resume 要走启动时的 alias
+
+alias 可以把 agent 指到另一个配置目录（例如 `CLAUDE_CONFIG_DIR`），会话记录存在那里。用裸 `claude --resume <id>` 续上一个经 alias 启动的 worker，找不到会话，报 `No conversation found with session ID`，agent 退回 shell。
+
+- `Spawn` 把实际用的 alias 记在 `Worker.Alias`（`""` 表示没用；`nil` 是记录这个字段之前的 worker，只能走默认）。
+- `spawn --resume` 没指定 `--alias` / `--no-alias` 时沿用它（`spawnBody.carryOver`，`internal/collie/superapi.go`）。
+
+## 选了 alias 就不传 --model
+
+alias 往往自带网关，网关只认它自己的模型（`ccx` 配 Fable 会被网关 409 拒掉）。所以模型跟随 alias，只有思考强度可选：
+
+- 启动时 `aliasArgs` 丢掉任何 `--model` / `-m` / `-c model=`（`internal/collie/aliases_parse.go`）；`Spawn` 和 `launchAgent` 记下的模型是 alias 的。
+- 设置保存时有 alias 就清掉对应模型（`Settings.aliasesOwnModels`）；`collie spawn --alias X --model Y` 忽略 `--model`，返回 `model_ignored` 提示改用 `--no-alias`。
+- 页面上派活栏、设置、新建对话框的模型选择器置灰，显示 alias 实际跑的模型（`followAlias`，`web/app.js`）。这个模型由 node 读 alias 时算好放在 `runs`：先看 alias 钉的 `--model` / `ANTHROPIC_MODEL`，没有就读它指向的配置（`CLAUDE_CONFIG_DIR` 的 settings.json、`CODEX_HOME` 的 config.toml 及 `-p` profile），`sonnet` 这类族名再按 `ANTHROPIC_DEFAULT_*_MODEL` 换成实际模型（`aliasRuns`，`internal/collie/aliases_model.go`）。都读不到时显示 agent 自己的默认模型。
+
+## 起不来的 worker 不留终端
+
+启动失败（`startAgentAs` 报错）或 agent 退回 shell（tick 判定 `workerDead`）时，先读屏幕尾部写进事件和给 Router 的消息，再关掉它的工作区。不关的话，侧栏会留一个空 shell，没人会去用它。
+
+代码见 `internal/collie/worker_spawn.go` 的 `Spawn`，以及 `internal/collie/worker_lifecycle.go` 的 `workerDead` 和 `paneTail`。
+
+## 目录在 worker 那台电脑上检查
+
+例如，macOS 上的 Router 执行 `collie spawn --machine sample-node --cwd ~/x` 时，`~` 会先被本机 shell 展开成 `/Users/alex/x`。如果目标 Linux node 上没有这个目录，herdr 不报错，直接在家目录起 shell，worker 就在错的地方干活。
+
+- CLI 把本机 `$HOME` 开头的 `--cwd` 换回 `~/…` 再发（`cliSpawn`，`internal/collie/cli.go`）。
+- hub 派到别的电脑前，经 node 的 `/api/dirs` 确认目录在不在；node 上不存在、又在别人家目录下（`/Users/<u>`、`/home/<u>`、`/data00/home/<u>`、`/root`）的路径，换到本机家目录下同一位置；hub 记得的其他电脑家目录再试一次（`resolveDir`、`resolveDirOn`，`internal/collie/cwd.go`）。仍找不到时，由目标电脑尝试在自己的家目录内创建。创建前解析家目录与最近存在的父目录的软链，并在家目录范围内执行创建（`worker_cwd.go`）。权限不足、路径冲突或越界会直接报错，远端断连或超时可重试。旧 node 仍可启动已有目录，自动创建需要更新 node。
+- 存在的路径原样用：例如目标机器上已经有 `/Users/alex/projects`，就直接使用该路径。
+- 新建会话页面（`launchAgent`）和终端（`openShell`）同样回退，返回带 `cwd`，回退原因放进页面会弹出的 `warning`（`withCwd`）；目录选择器（`/api/dirs`）不回退，找不到就报错，hub 也靠它判断目录在不在。
+
+## 被模型打断的 worker 由 Collie 自己续跑
+
+worker 一轮结束时屏幕底部是 agent 的错误，就按类型处理（`classifyStop`，`internal/collie/worker_resume.go`）：
+
+- 临时故障（可重试的 `API Error`、overloaded、ECONNRESET/ECONNREFUSED、408、非 505 的 5xx、stream disconnected）和读不出重置时间的 429：Collie 按 20 秒、1 分钟、3 分钟的间隔给原 worker 发「继续」。三次都没好，再按原来的方式交给 Router 换人。
+- 额度并且读得出重置时间（`resets 3pm (Asia/Shanghai)`、`Resets in 56h34m16s`、`try again at …`、`try again in 2 hours`、`可于 11:02 UTC (in 3h15m)`、`可于 03:02 UTC 后重试`、`|<unix 秒>`）：等到重置时间后一分钟再续跑，同时告诉 Router 一次，等不及的话由 Router 先 `stop` 再换人。没写时区的按 hub 本地时间算。
+- 确定性非重试错误（登录/密钥/余额如 `/login`、401/403、credit balance；确定性 4xx/505 如 400/404/409/422、不允许切换账号；地区限制；413 请求体超限）：不自动续跑，直接交给 Router 处理。
+
+专属外部会话（飞书等）的 worker 在同步等本轮答复：瞬时故障（`stopBlip`）和没有确定性耗尽标记的通用 429（`stopQuota` 但不命中硬额度）仍在原会话静默短重试，保留 `ConvTrigger` 锚点；只有硬额度（明确 `quota reached/exhausted`、用量/计费上限或已知数十小时重置）不在原地续跑，而是在 Collie 内可见报错一次并结束本轮、清理 `ConvTrigger`，由人或 Router 在额度恢复后重新派发，避免给早已离开的外部聊天补发迟到答复。重复结算且本轮已失败时各渠道都只提示一次（`workerSettled`，`internal/collie/worker_lifecycle.go`）。
+
+`classifyStop` 复用 Router 的 `classifyRouterFailure` 优先级：显式 HTTP 状态码优先于正文关键词（如 `API Error: 503 ... authentication ...` 仍按临时故障重试），非重试分类与额度重置优先于通用 `api error`。
+
+续跑计划存在 `Worker.ResumeAt`，hub 重启后不会丢，到时间由 tick 发出。三条规则避免重复发：
+
+- 只有计划到期、worker 没结束、状态是 idle/done，并且没有排队给它的新消息时才发；发不出去也算一次，三次后交给 Router。
+- worker 变成 working（人在终端里打了字、收到新消息、或者 agent 自己续上了）就取消计划。投递新消息时次数也清零。
+- 错误扫描从屏幕上最后一条「[collie] 继续」往下读，它上面那条已经处理过的错误不会再算一次。
+
+Router 不会每次续跑都被叫醒：下一条关于这个 worker 的事件会写「auto-resumed it N time(s)」。自动续跑注入的提示在会话记录里归为 `retry`，页面显示为单行系统提示，不冒充人的发言；侧栏把仍在自动重试的 worker 当作普通工作中，只有最终失败才显示错误原文和重试次数。
+
+## 汇报后再干活仍要完成结算
+
+`collie report` 只是当前回合的一次汇报，不能靠固定时间窗判断是否最终完成。完成边缘始终进入结算：先检查后台任务和模型错误，再用会话记录判断汇报后有没有新的实质工具、提问或用户回合；计划勾选和最后一句答复不算新工作。没有本地记录时用终端里的后续工具和持续进展回退判断。真正的收尾汇报只保留 report 事件，中途汇报后继续完成的回合还要再发一次完成事件，不能因为刚汇报过就吞掉报错或最终回复。

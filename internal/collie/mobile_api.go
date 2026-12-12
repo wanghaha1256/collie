@@ -25,14 +25,28 @@ type MobileThreadItem struct {
 
 func (s *Server) mobileRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
+	api("POST /api/chat/read", s.superRead)
+	api("POST /api/chat/clap", s.mobileClap)
 	api("GET /api/mobile/bootstrap", s.mobileBootstrap)
 	api("GET /api/mobile/sync", s.mobileSync)
 	api("GET /api/mobile/threads", s.mobileThreads)
 	api("GET /api/mobile/thread", s.mobileThreadDetail)
 }
 
-// Also expose the two pane handlers on NodeRoutes so remote machine panes work transparently!
-func init() {}
+func (s *Server) mobileExternalSnapshot(w http.ResponseWriter, r *http.Request) {
+	e := s.viewableByID(r.PathValue("id"))
+	if e == nil || e.path == "" {
+		writeJSON(w, 404, map[string]string{"error": "没有找到这个会话的记录"})
+		return
+	}
+	tr := newTranscript(e.path, e.format)
+	if err := tr.load(r.Context(), nil, true); err != nil {
+		fail(w, err)
+		return
+	}
+	var sync msgSync
+	writeJSON(w, 200, sync.patch(tr))
+}
 
 func (s *Server) maxEntrySeqLocked() int64 {
 	var maxN int64
@@ -48,11 +62,14 @@ func (s *Server) buildMobileThreadsLocked() []MobileThreadItem {
 	sp := s.sup
 	latestByThread := map[string]*Entry{}
 	for _, e := range sp.st.Entries {
+		if e.SilentPick || e.Removed || e.quietAsk() {
+			continue
+		}
 		th := e.Thread
 		if th == "" {
 			th = mainThread
 		}
-		if e.Role == "user" || e.Role == "collie" || isVisibleTimelineEvent(e) {
+		if e.Role == "user" || e.Role == "collie" || (e.Role == "event" && !e.quietAsk()) {
 			latestByThread[th] = e
 		}
 	}
@@ -140,24 +157,19 @@ func (s *Server) mobileBootstrap(w http.ResponseWriter, r *http.Request) {
 	threads := s.buildMobileThreadsLocked()
 	s.sup.mu.Unlock()
 
-	var relayView *RelayStatusView
-	if s.relay != nil {
-		rv := s.relay.Status()
-		relayView = &rv
-	}
 	hubName := "Collie Hub"
 	if ms := s.herdr.Machines(); len(ms) > 0 && ms[0].Name != "" {
 		hubName = ms[0].Name
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"hub_name":  hubName,
-		"version":   version,
-		"latest_n":  latestN,
-		"super":     sv,
-		"state":     ps,
-		"threads":   threads,
-		"relay":     relayView,
+		"ok":       true,
+		"hub_name": hubName,
+		"version":  version,
+		"latest_n": latestN,
+		"super":    s.sup.mobileView(sv),
+		"state":    ps,
+		"threads":  threads,
+
 		"addresses": s.addresses(r),
 	})
 }
@@ -178,76 +190,53 @@ func (s *Server) mobileSync(w http.ResponseWriter, r *http.Request) {
 
 	sp := s.sup
 	sp.mu.Lock()
-	latestN := s.maxEntrySeqLocked()
-	memEntries := slices.Clone(sp.st.Entries)
-	sp.mu.Unlock()
-
+	if err := sp.flushLocked(); err != nil {
+		sp.mu.Unlock()
+		fail(w, err)
+		return
+	}
+	// Never advance the cursor across a truncated gap. A reconnect can span
+	// both the working set and many pages of archived rows.
 	var delta []*Entry
+	err := loadRows(sp.db, `SELECT data FROM entries WHERE (thread=? OR (?='chat:main' AND thread='')) AND n>? ORDER BY n`,
+		func(e *Entry) { delta = append(delta, e) }, thread, thread, afterN)
+	if err != nil {
+		sp.mu.Unlock()
+		fail(w, err)
+		return
+	}
 	resolvedPicks := map[string]*DecisionPick{}
-	clapsMap := map[string]int{}
-
-	var minMemN int64 = -1
-	for _, e := range memEntries {
-		if e == nil {
-			continue
-		}
-		eThread := e.Thread
-		if eThread == "" {
-			eThread = mainThread
-		}
-		if eThread != thread {
-			continue
-		}
-		n := idNum(e.ID)
-		if minMemN < 0 || n < minMemN {
-			minMemN = n
-		}
-		if n > afterN {
-			cp := *e
-			delta = append(delta, &cp)
-		} else {
-			if e.Pick != nil {
-				resolvedPicks[e.ID] = e.Pick
-			}
-			if e.Claps > 0 {
-				clapsMap[e.ID] = e.Claps
+	for _, e := range sp.st.Entries {
+		if !e.Removed && !e.quietAsk() && (e.Thread == thread || (thread == mainThread && e.Thread == "")) && idNum(e.ID) <= afterN {
+			if p := sp.mobilePickLocked(e); p != nil {
+				resolvedPicks[e.ID] = p
 			}
 		}
 	}
-
-	// If client's after_n is older than the in-memory 600-entry window, pull the gap from SQLite.
-	if afterN > 0 && minMemN > afterN+1 && sp.db != nil {
-		sp.flush()
-		var olderGap []*Entry
-		loadEntryRows(sp.db,
-			`SELECT data, claps FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n > ? AND n < ? ORDER BY n ASC LIMIT 400`,
-			func(e *Entry) { olderGap = append(olderGap, e) },
-			thread, thread, afterN, minMemN,
-		)
-		if len(olderGap) > 0 {
-			delta = append(olderGap, delta...)
-		}
+	clapsMap := sp.mobileClapsLocked()
+	visible := sp.receiptEntriesLocked(delta, s.receiptMachines(), nil)
+	rows := sp.mobileEntriesLocked(visible, clapsMap)
+	latestN := afterN
+	for _, e := range rows {
+		latestN = max(latestN, idNum(e.ID))
 	}
-	if delta == nil {
-		delta = []*Entry{}
-	}
+	sp.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"thread":             thread,
 		"after_n":            afterN,
 		"latest_n":           latestN,
-		"entries":            delta,
+		"entries":            rows,
 		"resolved_picks":     resolvedPicks,
 		"claps":              clapsMap,
 		"pending":            sv.Pending,
 		"pinned":             sv.Pinned,
-		"last_read_entry_id": sv.LastReadEntryID,
+		"last_read_entry_id": sv.Read.ID,
 		"router":             sv.Router,
 		"workers":            sv.Workers,
 		"machines":           ps.Machines,
 		"agents":             ps.Agents,
-		"relay":              sv.Relay,
 	})
 }
 
@@ -289,7 +278,7 @@ func (s *Server) mobileThreadDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		if wth == threadID {
 			cp := *wk
-			slimEndedWorkerView(&cp)
+
 			workers = append(workers, &cp)
 		}
 	}
@@ -301,7 +290,7 @@ func (s *Server) mobileThreadDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"thread":  threadID,
-		"entries": entries,
+		"entries": sp.mobileEntries(entries),
 		"workers": workers,
 	})
 }
@@ -327,8 +316,8 @@ func (s *Server) mobilePaneSnapshot(w http.ResponseWriter, r *http.Request) {
 	structured := false
 	if err == nil && kind != "" {
 		if tr := s.transcriptFor("mob:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
-			tr.openTail()
-			msgs = tr.view()
+			_ = tr.load(ctx, nil, true)
+			msgs = tr.publicMessages()
 			structured = true
 		}
 	}
@@ -381,9 +370,7 @@ func (s *Server) mobilePaneAnswer(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		if s.sup != nil {
-			s.sup.touchPaneActivity(id)
-		}
+
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "picked": strings.Join(body.Keys, "+")})
 		return
 	}
@@ -432,8 +419,6 @@ func (s *Server) mobilePaneAnswer(w http.ResponseWriter, r *http.Request) {
 		fail(w, sendErr)
 		return
 	}
-	if s.sup != nil {
-		s.sup.touchPaneActivity(id)
-	}
+
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "picked": chosen.Label})
 }

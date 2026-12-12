@@ -1,0 +1,246 @@
+name: iOS
+
+on:
+  push:
+    branches: ['**']
+    paths: ['ios/**', '.github/workflows/ios.yml']
+    tags: ['ios-v*']
+  pull_request:
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+    inputs:
+      upload_testflight:
+        description: 'Archive and upload signed build to TestFlight (requires Apple signing secrets)'
+        type: boolean
+        default: false
+      version:
+        description: 'Marketing version for manual upload, in X.Y.Z form'
+        type: string
+        default: ''
+      build_number:
+        description: 'Optional build number override; must exceed every observed ASC build'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref_type == 'branch') ||
+      (github.event_name == 'workflow_dispatch' && inputs.upload_testflight == false)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    concurrency:
+      group: ios-verify-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode and enforce minimum Xcode and iOS SDK versions
+        shell: bash
+        env:
+          IOS_XCODE_VERSION: ${{ vars.IOS_XCODE_VERSION }}
+          IOS_MIN_XCODE_VERSION: ${{ vars.IOS_MIN_XCODE_VERSION }}
+          IOS_MIN_SDK_VERSION: ${{ vars.IOS_MIN_SDK_VERSION }}
+        run: ios/scripts/select-xcode.sh
+
+      - name: Static, resource, icon, and privacy manifest validation
+        run: |
+          python3 ios/scripts/validate-ios.py
+          for icon in ios/Duomu/Resources/Assets.xcassets/AppIcon.appiconset/*.png; do
+            alpha=$(sips -g hasAlpha "$icon" | awk '/hasAlpha:/ {print $2}')
+            echo "$icon hasAlpha=$alpha"
+            test "$alpha" = "no"
+          done
+
+      - name: Run DuomuCore SwiftPM unit tests
+        working-directory: ios/Packages/DuomuCore
+        run: swift test
+
+      - name: Run TestFlight automation unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test ios/scripts/tests/*.test.mjs
+          python3 -m unittest discover -s ios/scripts/tests -p 'test_*.py' -v
+
+      - name: Build Duomu app and DuomuWidgets extension for iOS Simulator
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Duomu.xcodeproj \
+            -scheme Duomu \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/sim-derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build Duomu app and DuomuWidgets extension for iOS Device (arm64, unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Duomu.xcodeproj \
+            -scheme Duomu \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Simulator UI and Dynamic Island smoke screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/ios-simulator-screenshots"
+          mkdir -p "$OUT_DIR"
+
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          preferred = ("iPhone 17 Pro", "iPhone 17", "iPhone 16 Pro", "iPhone 16", "iPhone 15 Pro", "iPhone 15")
+          candidates = []
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable"):
+                      candidates.append((d.get("name", ""), d.get("udid", "")))
+          for target in preferred:
+              for name, udid in candidates:
+                  if name == target:
+                      print(udid)
+                      sys.exit(0)
+          for name, udid in candidates:
+              # Duo exposes two displays, so simctl screenshot requires a display ID.
+              if "iPhone" in name and "Duo" not in name:
+                  print(udid)
+                  sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+          APP_PATH="$RUNNER_TEMP/sim-derived/Build/Products/Debug-iphonesimulator/Duomu.app"
+          test -d "$APP_PATH"
+          xcrun simctl install "$UDID" "$APP_PATH"
+          BUNDLE_ID="site.taoai.duomu"
+
+          # 1. Pairing screen (Light)
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" --ui-light
+          sleep 3
+          xcrun simctl io "$UDID" screenshot "$OUT_DIR/01-pairing-light.png"
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+
+          # 2. Demo Dashboard (Light)
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" --ui-demo --ui-light
+          sleep 4
+          xcrun simctl io "$UDID" screenshot "$OUT_DIR/02-dashboard-demo-light.png"
+
+          # 3. Background app to inspect Dynamic Island Live Activity pill on Home Screen / Settings
+          xcrun simctl launch "$UDID" com.apple.Preferences
+          sleep 3
+          xcrun simctl io "$UDID" screenshot "$OUT_DIR/03-dynamic-island-compact.png"
+          xcrun simctl terminate "$UDID" com.apple.Preferences || true
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+
+          # 4. Demo Dashboard (Dark)
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" --ui-demo --ui-dark
+          sleep 4
+          xcrun simctl io "$UDID" screenshot "$OUT_DIR/04-dashboard-demo-dark.png"
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+
+          # 5. Settings sheet (Light)
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" --ui-settings --ui-light
+          sleep 4
+          xcrun simctl io "$UDID" screenshot "$OUT_DIR/05-settings-demo-light.png"
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+          xcrun simctl shutdown "$UDID" || true
+          ls -la "$OUT_DIR"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-simulator-screenshots
+          path: ${{ runner.temp }}/ios-simulator-screenshots/*.png
+          retention-days: 7
+          if-no-files-found: error
+
+  testflight:
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'ios-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.upload_testflight == true)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    environment: ios-release
+    concurrency:
+      group: ios-testflight-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode and enforce minimum Xcode and iOS SDK versions
+        shell: bash
+        env:
+          IOS_XCODE_VERSION: ${{ vars.IOS_XCODE_VERSION }}
+          IOS_MIN_XCODE_VERSION: ${{ vars.IOS_MIN_XCODE_VERSION }}
+          IOS_MIN_SDK_VERSION: ${{ vars.IOS_MIN_SDK_VERSION }}
+        run: ios/scripts/select-xcode.sh
+
+      - name: Run fast release gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/validate-ios.py
+          swift test --package-path ios/Packages/DuomuCore
+
+      - name: Archive, verify, and upload to TestFlight
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_APP_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_APP_BASE64 }}
+          APPLE_PROVISIONING_PROFILE_WIDGET_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_WIDGET_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_P8_BASE64: ${{ secrets.ASC_PRIVATE_KEY_P8_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          ASC_BETA_GROUPS: ${{ vars.ASC_BETA_GROUPS }}
+          ASC_BETA_WHAT_TO_TEST: ${{ vars.ASC_BETA_WHAT_TO_TEST }}
+          ASC_BETA_LOCALE: ${{ vars.ASC_BETA_LOCALE }}
+          VERSION_INPUT: ${{ inputs.version }}
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: ios/scripts/testflight-release.sh
+
+      - name: Upload verified release artifacts
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-testflight-${{ env.IOS_RELEASE_LABEL }}
+          path: ${{ env.IOS_ARTIFACT_DIR }}
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Destroy temporary signing material
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -x ios/scripts/cleanup-testflight.sh ]]; then
+            ios/scripts/cleanup-testflight.sh
+          else
+            printf 'Release scripts unavailable; no signing material was installed.\n'
+          fi

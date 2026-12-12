@@ -1,0 +1,41 @@
+# Router（Collie 本体）的坑
+
+## 看不到 Router ≠ Router 没了
+
+hub 的 `agent.list` 跨机器合并：没连上（或这次没答）的电脑整台被跳过，不报错。hub 刚重启、node 自升级重连的几秒里，tick 看不到另一台电脑上的 Router，就会去 `ensureRouter`。
+
+- 启动前（目录同步成功、那台电脑已连上之后）再看一次 agent 列表，Router 在就沿用，不再起新的；清理旧的 `collie · router` 工作区也放在这之后，否则看不见的旧工作区关不掉。
+- herdr 仍拒绝名字 `collie`（`agent_name_taken`）时：占名的是 Router 目录里的活 agent，就保留它、关掉刚起的工作区；否则新 Router 取 `collie-2`…`collie-9`。
+- 实际 herdr 名字记在 kv `router_on` 的 `name`；`liveAgents` 把它映射回逻辑名 `routerName`，发消息用 `routerPane()` 定位当前 Router 的窗格，再走 `Herdr.Prompt`。
+
+手动切换电脑时，已断连的旧电脑或超过离线宽限期仍未应答的旧电脑可跳过交接。Hub 用已保存的记忆启动新会话，并在聊天里提示已跳过旧机同步。旧电脑在切换前恢复应答时，仍先交接与同步记忆再切换。离线迁出后，旧电脑恢复应答时会回收旧 Router。投递和迟到回执按电脑、目录和会话名称定位当前 Router。暂停投递会取消尚未开始的交接，已经开始写记忆的交接可以继续完成。
+
+代码见 `internal/collie/router_name.go` 和 `internal/collie/super_router.go` 的 `ensureRouter`。
+
+## 系统错误先给能处理的一方
+
+人只该看到要他做决定或动手的错误。新加往聊天里发 `"error"` 条目（会推送）之前，先想谁能处理：
+
+- 会自己过去的（电脑重连、名字被占）：程序重试。Router 起不来时每次只记日志，连续失败 `routerFailsToTell` 次才对人说一次；没装 agent 这种重试没用的立刻说。
+- 请求体超限（413）：不向原会话发送自动续跑消息。Worker 交给 Router 处理，Router 自己遇到时提示人在「换 Agent 重试」里开启新会话，再带上进度摘要继续。需要附图时先缩小图片体积。
+- 要判断的（worker 没起来、agent 报额度/登录错误、alias 用不了）：作为 spawn 的返回或 `ingest` 事件交给 Router，Router 重试或用一句话告诉人。
+- spawn 的名字被 herdr 里别的 agent 占了：自动换 `名字-2`…，返回里的 `worker` 是实际名字；被正在跑的 worker 占了就报错并给出可用名字。
+
+代码：`internal/collie/self_heal.go`。
+
+## 做梦的清理要找对电脑
+
+Collie 和做梦都跑在 `router_machine` 上，workspace ID 带 `@电脑` 后缀。清理只看 hub 本机的 herdr，就关不掉那台电脑上上一次做梦的会话：它一直占着名字 `collie-dream`，之后每次新起的做梦 agent 都改名失败，失败的 workspace 也会一个个留下（11-26）。
+
+- 按标签关 workspace 时带上电脑：开始做梦前关旧 Router 所在和这次要跑的那台，结束时关这次做梦跑的那台（记在 `dreamRun.machine`）。
+- 开始前再按名字清一遍：那台电脑上还叫 `collie-dream` 的 agent，不管 workspace 标签是什么都关掉。
+- agent 起来但没能启动或改名时，关掉刚建的 workspace。
+
+代码：`closeWorkspaces`、`closeOldDreams`、`StartDream`（`internal/collie/dream.go`）。
+
+## Worker 活动和任务索引
+
+- Worker 从实际结束起在界面快照保留 12 小时，在 `collie list` 保留 24 小时。没有结束时间的旧记录按创建时间计算。
+- `collie show WORKER` 的 `last active` 取最近的创建、回报或会话记录更新时间。会话有原生计划时，`progress` 显示已完成步数和当前步骤。没有会话记录或电脑离线时，仍可查看现有状态、回报和终端入口。这两个信号可用于检查推进情况，验收仍以结果证据为准。
+- Hub 从任务跟进注册表生成 `router/memory/tasks/index.md`，列出开放任务、绑定 Worker、待决事项和下次检查时间。用 `collie task` 更新跟进状态。已有同名任务文件会保留，索引在该路径可用后生成。
+- 交接完成和 Dream 收尾时记录记忆体积审计，包括启动时加载的记忆总字节数、生成的索引大小，以及超过体积预算的任务和笔记。

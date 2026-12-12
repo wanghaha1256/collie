@@ -1,12 +1,11 @@
 package collie
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
-	"os"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,64 +22,26 @@ import (
 
 var genericTitles = map[string]bool{"": true, "claude": true, "claude code": true, "codex": true, "agy": true, "antigravity": true, "bash": true, "zsh": true}
 
+// titleRunes caps a title by characters, not bytes, so a Chinese one isn't cut at a third.
+const titleRunes = 60
+
+// spinnerGlyph is what an agent puts before the topic in its terminal title to
+// show it's busy or idle: braille spinner frames and claude's "✳"-style stars.
+// A title's own leading emoji or bracket ("🟢 [下载] …") is part of the name.
+func spinnerGlyph(r rune) bool {
+	return unicode.IsSpace(r) || r >= 0x2800 && r <= 0x28FF || r >= 0x2722 && r <= 0x273D || r == '·' || r == '*'
+}
+
 // cleanTitle drops the spinner/status glyphs claude puts in front of the topic.
 func cleanTitle(t string) string {
-	t = strings.TrimLeftFunc(t, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
-	t = strings.TrimSpace(t)
+	t = strings.TrimSpace(strings.TrimLeftFunc(t, spinnerGlyph))
 	if genericTitles[strings.ToLower(t)] {
 		return ""
 	}
-	return clip(t, 60)
-}
-
-var codexNames struct {
-	sync.Mutex
-	mod    time.Time
-	m      map[string]string
-	byName map[string]string
-}
-
-func (s *Server) codexThreadName(id string) string {
-	s.loadCodexNames()
-	codexNames.Lock()
-	defer codexNames.Unlock()
-	return codexNames.m[id]
-}
-
-func (s *Server) codexIDByName(name string) string {
-	s.loadCodexNames()
-	codexNames.Lock()
-	defer codexNames.Unlock()
-	return codexNames.byName[name]
-}
-
-func (s *Server) loadCodexNames() {
-	path := filepath.Join(envOr("CODEX_HOME", filepath.Join(s.home, ".codex")), "session_index.jsonl")
-	fi, err := os.Stat(path)
-	if err != nil {
-		return
+	if r := []rune(t); len(r) > titleRunes {
+		t = strings.TrimSpace(string(r[:titleRunes])) + " …"
 	}
-	codexNames.Lock()
-	defer codexNames.Unlock()
-	if !fi.ModTime().Equal(codexNames.mod) {
-		m, byName := map[string]string{}, map[string]string{}
-		if f, err := os.Open(path); err == nil {
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 64<<10), 1<<20)
-			for sc.Scan() {
-				var e struct {
-					ID   string `json:"id"`
-					Name string `json:"thread_name"`
-				}
-				if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID != "" {
-					m[e.ID] = e.Name // later lines are renames
-					byName[e.Name] = e.ID
-				}
-			}
-			f.Close()
-		}
-		codexNames.mod, codexNames.m, codexNames.byName = fi.ModTime(), m, byName
-	}
+	return t
 }
 
 var agyTitles struct {
@@ -121,6 +82,19 @@ type paneSession struct {
 	Title   string     `json:"title,omitempty"`
 	Session string     `json:"session,omitempty"` // id to resume it by
 	Run     *[2]string `json:"run,omitempty"`     // model, effort it was started with
+	// Ran: the model and effort its latest reply used, from its own log. It
+	// beats Run: the agent may have been started elsewhere, or switched since.
+	Ran *[2]string `json:"ran,omitempty"`
+	// Context: how full its context window is, from the same log.
+	Context *ctxUsage `json:"context,omitempty"`
+	// HumanAt: when the human last wrote in it, else when it started (humanAt).
+	HumanAt time.Time `json:"human_at,omitzero"`
+	// Archived: its agent's own archive has it (archived.go).
+	Archived bool `json:"archived,omitempty"`
+	// Scheduled: has an active scheduled task / automation (session_meta.go).
+	Scheduled bool `json:"scheduled,omitempty"`
+	// Pinned: pinned in its agent's own sidebar (session_meta.go).
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // localSessions maps this machine's agent panes (local ids) to their sessions.
@@ -128,7 +102,7 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 	out := map[string]paneSession{}
 	agents, err := s.herdr.Agents(ctx)
 	if err != nil {
-		return out
+		return nil // a failed refresh must not replace the last good metadata
 	}
 	if panes, err := s.herdr.Panes(ctx); err == nil {
 		alive := map[string]bool{}
@@ -136,6 +110,27 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 			alive[p.ID] = true
 		}
 		s.herdr.pruneRuns(alive, func(m string) bool { return m == "" })
+		s.agy.prune(alive)
+		s.contextLaunches.Range(func(key, _ any) bool {
+			if !alive[key.(string)] {
+				s.contextLaunches.Delete(key)
+			}
+			return true
+		})
+	}
+	archived := s.archivedIDs()
+	var codexAuto, codexPin map[string]bool
+	claudeSched := map[string]map[string]bool{}
+	claudeScheduled := func(dir, session string) bool {
+		if dir == "" || session == "" {
+			return false
+		}
+		m, ok := claudeSched[dir]
+		if !ok {
+			m = claudeScheduledIn(dir)
+			claudeSched[dir] = m
+		}
+		return m[session]
 	}
 	for _, a := range agents {
 		local, machine := split(a.PaneID)
@@ -150,47 +145,98 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 		var t string
 		switch kind {
 		case "codex":
+			if a.Session != nil && a.Session.Kind == "path" {
+				sess = sessionID(a.Session.Kind, a.Session.Value)
+			}
 			t = s.codexThreadName(sess)
 		case "agy":
-			if sess == "" {
-				// Antigravity doesn't tell herdr its conversation; pair it like the chat view does.
-				if p, _ := s.findTranscript("agy", "", "", local, deref(a.Cwd)); p != "" {
-					sess = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(p))))
-				}
+			sessKind, value := "", ""
+			if a.Session != nil {
+				sessKind, value = a.Session.Kind, a.Session.Value
 			}
+			_, sess = s.agyPaneSession(ctx, local, deref(a.Cwd), sessKind, value)
 			t = s.agyTitle(sess)
 		}
 		if t = cleanTitle(t); t == "" {
 			tt := a.TerminalTitle
 			if kind == "codex" {
 				// codex titles its terminal "<thread name> | <user>"
+				if a.Session == nil || a.Session.Value == "" {
+					sess = s.codexPaneSession(a)
+				}
 				if i := strings.LastIndex(tt, " | "); i > 0 {
 					tt = tt[:i]
-				}
-				if sess == "" {
-					sess = s.codexIDByName(strings.TrimSpace(tt))
 				}
 			}
 			t = cleanTitle(tt)
 		}
+		if s.isWorkbenchRouterDir(deref(a.Cwd)) {
+			t = "Collie"
+		}
 		run, _ := s.herdr.Run(local)
-		if t != "" || sess != "" || run != nil {
-			out[local] = paneSession{Title: t, Session: sess, Run: run}
+		ps := paneSession{Title: t, Session: sess, Run: run, Archived: archived[sess]}
+		if sess != "" {
+			switch kind {
+			case "codex":
+				if codexAuto == nil {
+					codexAuto = s.codexScheduledIDs()
+					codexPin = s.codexPinnedIDs()
+				}
+				ps.Scheduled = codexAuto[sess]
+				ps.Pinned = codexPin[sess]
+			case "claude":
+				ps.Scheduled = claudeScheduled(deref(a.Cwd), sess)
+			}
+		}
+		if sess != "" && (kind == "claude" || kind == "codex" || kind == "agy") {
+			path, u := s.paneContext(ctx, kind, sess, local, deref(a.Cwd), 0)
+			ps.HumanAt = humanAt(path, kind)
+			if u.Used > 0 || u.Model != "" || u.Effort != "" {
+				if u.Model != "" || u.Effort != "" {
+					ps.Ran = &[2]string{u.Model, u.Effort}
+				}
+				if u.Used > 0 {
+					ps.Context = &ctxUsage{Used: u.Used, Window: u.Window}
+				}
+			}
+		}
+		if t != "" || sess != "" || run != nil || ps.Context != nil || !ps.HumanAt.IsZero() {
+			out[local] = ps
 		}
 	}
 	return out
 }
 
+func (s *Server) sessionUsage(kind, session string) *ctxUsage {
+	_, u := s.paneContext(context.Background(), kind, session, "", "", 0)
+	if u.Used == 0 && u.Model == "" && u.Effort == "" {
+		return nil
+	}
+	return &u
+}
+
+// getTitles: GET /api/titles?archived=<ids>&dir=<cwd>; the hub names the ended
+// sessions it remembers here, and hears which of them are archived, pinned or scheduled.
 func (s *Server) getTitles(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"sessions": s.titlesFor("", r.Context())})
+	writeJSON(w, 200, map[string]any{
+		"sessions":  s.titlesFor("", r.Context()),
+		"archived":  s.archivedAmong(splitIDs(r.URL.Query().Get("archived"))),
+		"pinned":    s.codexPinnedList(),
+		"scheduled": s.scheduledList(r.URL.Query()["dir"]),
+	})
 }
 
 // titlesFor returns the cached titles of one machine ("" = this one) and
 // refreshes them in the background, so building the state never waits.
 type titleCache struct {
 	at      time.Time
+	version uint64 // increments only when a refresh successfully replaces m
 	m       map[string]paneSession
 	loading bool
+	// archived: those of its ended sessions it says are archived (nil: it didn't say).
+	archived  map[string]bool
+	pinned    map[string]bool
+	scheduled map[string]bool
 }
 
 var titles = struct {
@@ -198,7 +244,22 @@ var titles = struct {
 	by map[string]*titleCache
 }{by: map[string]*titleCache{}}
 
+func forgetLocalTitles() {
+	titles.Lock()
+	if c := titles.by[""]; c != nil {
+		c.at = time.Time{}
+	}
+	titles.Unlock()
+}
+
 func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneSession {
+	m, _ := s.titlesForVersion(machine, ctx)
+	return m
+}
+
+// titlesForVersion also returns the successful metadata refresh version that
+// produced m, so consumers can tell a cached copy from a new observation.
+func (s *Server) titlesForVersion(machine string, ctx context.Context) (map[string]paneSession, uint64) {
 	titles.Lock()
 	c := titles.by[machine]
 	if c == nil {
@@ -209,25 +270,53 @@ func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneS
 	if stale {
 		c.loading = true
 	}
-	m := c.m
+	m, version := c.m, c.version
 	titles.Unlock()
 	if !stale {
-		return m
+		return m, version
 	}
 	load := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		var got map[string]paneSession
+		var archived, pinned, scheduled map[string]bool
 		if machine == "" {
 			got = s.localSessions(ctx)
 		} else if client, err := s.herdr.Client(machine); err == nil {
-			req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/titles", nil)
+			q := url.Values{}
+			q.Set("archived", strings.Join(s.endedOn(machine), ","))
+			for _, dir := range s.endedClaudeDirsOn(machine) {
+				q.Add("dir", dir)
+			}
+			u := "http://node/api/titles?" + q.Encode()
+			req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 			if resp, err := client.Do(req); err == nil {
 				var body struct {
-					Sessions map[string]paneSession `json:"sessions"`
+					Sessions  map[string]paneSession `json:"sessions"`
+					Archived  *[]string              `json:"archived"`
+					Pinned    *[]string              `json:"pinned"`
+					Scheduled *[]string              `json:"scheduled"`
 				}
 				if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Sessions != nil {
 					got = body.Sessions
+					if body.Archived != nil {
+						archived = map[string]bool{}
+						for _, id := range *body.Archived {
+							archived[id] = true
+						}
+					}
+					if body.Pinned != nil {
+						pinned = map[string]bool{}
+						for _, id := range *body.Pinned {
+							pinned[id] = true
+						}
+					}
+					if body.Scheduled != nil {
+						scheduled = map[string]bool{}
+						for _, id := range *body.Scheduled {
+							scheduled[id] = true
+						}
+					}
 				}
 				resp.Body.Close()
 			}
@@ -235,19 +324,20 @@ func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneS
 		titles.Lock()
 		c.loading, c.at = false, time.Now()
 		if got != nil {
-			c.m = got
+			c.m, c.archived, c.pinned, c.scheduled = got, archived, pinned, scheduled
+			c.version++
 		}
 		titles.Unlock()
 	}
 	if m == nil {
 		load() // first time: worth the wait
 		titles.Lock()
-		m = c.m
+		m, version = c.m, c.version
 		titles.Unlock()
-		return m
+		return m, version
 	}
 	go load()
-	return m
+	return m, version
 }
 
 // freeName picks an unused handle like "claude-2" for an agent the human

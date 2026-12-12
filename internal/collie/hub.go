@@ -1,31 +1,23 @@
 package collie
 
 import (
-	"bufio"
 	"bytes"
-	"context"
-	"crypto/rand"
+	"compress/gzip"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
-	"encoding/base32"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/hashicorp/yamux"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -35,6 +27,14 @@ import (
 // to that machine's node; everything about this machine is handled here.
 func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if nativeArchiveRoute(r.Pattern) {
+			s.archiveChangeMu.Lock()
+			defer s.archiveChangeMu.Unlock()
+		}
+		if r.Pattern == paneAskRoute && s.privateWorkbenchPane(r.PathValue("id")) {
+			writeJSON(w, 200, map[string]any{"asking": false})
+			return
+		}
 		machine, path := "", r.URL.Path
 		for _, key := range []string{"id", "target"} {
 			if v := r.PathValue(key); v != "" {
@@ -45,15 +45,37 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		}
 		var body []byte
 		switch {
-		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/trust", r.URL.Path == "/api/update":
+		case r.URL.Path == "/api/file" && r.Header.Get("Sec-Fetch-Dest") == "document" && isHTMLFileRequest(r.URL.Query()):
+			h(w, r)
+			return
+		case r.URL.Path == fileDirectoryPath, r.URL.Path == "/api/dirs", r.URL.Path == fsCompletePath, r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/commands", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/sysmon", r.URL.Path == tokenBucketsPath, r.URL.Path == "/api/sub-usage", r.URL.Path == "/api/sub-usage/inventory", r.URL.Path == "/api/sub-usage/probe":
 			machine = r.URL.Query().Get("machine")
-		case r.URL.Path == "/api/agents" && r.Method == "POST":
+			if r.URL.Path == "/api/update" {
+				// The hub already knows the latest release; a node that reaches
+				// GitHub badly then only has to download it. Keep an explicit
+				// caller-provided tag instead of overwriting it with cached state.
+				q := r.URL.Query()
+				if strings.TrimSpace(q.Get("tag")) == "" {
+					if tag := latestVersion(false); tag != "" {
+						q.Set("tag", tag)
+						r.URL.RawQuery = q.Encode()
+					}
+				}
+			}
+		case (r.URL.Path == "/api/agents" || r.URL.Path == nodeLaunchAgentPath) && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			var b struct {
-				Machine string `json:"machine"`
+				Machine    string `json:"machine"`
+				Cwd        string `json:"cwd"`
+				RequireCwd bool   `json:"require_cwd"`
 			}
 			json.Unmarshal(body, &b)
 			machine = b.Machine
+			// An older node would silently ignore require_cwd on /api/agents.
+			path = "/api/agents"
+			if checkedLaunchDir(b.RequireCwd || r.URL.Path == nodeLaunchAgentPath, b.Cwd) {
+				path = nodeLaunchAgentPath
+			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		case r.URL.Path == "/api/state":
 			machine = ""
@@ -62,16 +84,50 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			h(w, r)
 			return
 		}
-		s.forward(w, r, machine, path, body)
+		var legacy http.HandlerFunc
+		if nativeArchiveRoute(r.Pattern) {
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+				return
+			}
+		}
+		if r.Pattern == paneSubmitRoute {
+			// Retain the submitted body in case the node predates this route.
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+				return
+			}
+			legacy = h
+		}
+		s.forward(w, r, machine, path, body, legacy)
 	}
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path string, body []byte) {
+var errMissingNodeRoute = errors.New("node does not serve this route")
+var errNodeLaunchUnsupported = errors.New("node does not support checked launches")
+
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path string, body []byte, legacy http.HandlerFunc) {
+	var reader readerCacheWrite
+	if path == "/api/file" && r.Method == http.MethodGet {
+		q := r.URL.Query()
+		mode := q.Get("as")
+		if q.Get("reader") == "1" && q.Get("download") != "1" && (mode == "" || mode == "html" || mode == "image") {
+			reader = s.readerCacheWrite(r, machine, q.Get("path"), mode)
+		}
+	}
 	client, err := s.herdr.Client(machine)
 	if err != nil {
+		if s.serveCachedReaderFile(w, reader.key) {
+			return
+		}
 		writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
 		return
 	}
+	started := time.Now()
 	rp := &httputil.ReverseProxy{
 		Transport:     client.Transport,
 		FlushInterval: -1,
@@ -83,14 +139,58 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			pr.Out.URL.RawQuery = q.Encode()
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			if reader.key.device != "" {
+				// Let the transport decode the node response. The cache
+				// holds preview bytes and the hub negotiates its own gzip.
+				pr.Out.Header.Del("Accept-Encoding")
+			}
+			if path == "/api/transcript" {
+				pr.Out.Header.Del(endedTranscriptRoleHeader)
+				if role := s.endedTranscriptRole(q.Get("kind"), q.Get("session"), machine); role != "" {
+					pr.Out.Header.Set(endedTranscriptRoleHeader, role)
+				}
+			}
 			if body != nil {
 				pr.Out.Body = io.NopCloser(bytes.NewReader(body))
 				pr.Out.ContentLength = int64(len(body))
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if r.URL.Path == "/api/file" && r.URL.Query().Get("download") != "1" && r.URL.Query().Get("as") == "html" && resp.StatusCode == http.StatusOK && isHTMLPath(r.URL.Query().Get("path")) {
-				setHTMLSandboxHeaders(resp.Header)
+			if r.Pattern == paneChatRoute && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				resp.Body = s.filterNodeChatScrollback(r.Context(), resp.Body, r.PathValue("id"))
+			}
+			if r.URL.Path == "/api/file" {
+				fileTiming(resp.Header, "file_relay", started)
+				if reader.key.device != "" {
+					if err := s.cacheReaderResponse(reader, resp); err != nil {
+						return err
+					}
+				}
+			}
+			// Only a Go mux's route miss allows the legacy herdr path. A
+			// pane not found is JSON, and a lost response may hide a write.
+			const missing = "404 page not found\n"
+			if (legacy != nil || path == nodeLaunchAgentPath) && resp.StatusCode == http.StatusNotFound &&
+				resp.Header.Get("Content-Type") == "text/plain; charset=utf-8" {
+				b, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(missing)+1)))
+				if err != nil {
+					return err
+				}
+				if string(b) == missing {
+					resp.Body.Close()
+					if path == nodeLaunchAgentPath {
+						return errNodeLaunchUnsupported
+					}
+					return errMissingNodeRoute
+				}
+				resp.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(b), resp.Body), resp.Body}
+			}
+			if r.URL.Path == "/api/file" && resp.StatusCode == http.StatusOK && isHTMLFileRequest(r.URL.Query()) {
+				// Older nodes can still return a directly renderable document.
+				setFileAttachmentHeaders(resp.Header, "attachment")
 				return nil
 			}
 			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
@@ -101,185 +201,79 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			if err != nil {
 				return err
 			}
+			pane := r.PathValue("id")
+			if nativeArchiveRoute(r.Pattern) && resp.StatusCode == http.StatusOK {
+				var input struct{ Kind string }
+				var outcome struct {
+					OK   bool
+					Note string
+				}
+				if json.Unmarshal(body, &input) == nil && json.Unmarshal(b, &outcome) == nil && outcome.OK && outcome.Note == "" {
+					if kind := externalKinds[input.Kind]; kind != "" {
+						id, _ := split(pane)
+						s.recordNativeArchiveChange(r.Context(), machine, kind, id, r.Pattern == sessionArchiveRoute)
+					}
+				}
+			}
+			if r.Pattern == paneLastRoute {
+				screen := resp.Header.Get(nodeTerminalFallbackHeader) == "1"
+				resp.Header.Del(nodeTerminalFallbackHeader)
+				if screen && s.privateWorkbenchScrollback(r.Context(), pane) {
+					resp.StatusCode = http.StatusNotFound
+					b = []byte(`{"error":"no transcript"}`)
+				}
+			}
+			if r.Pattern == paneAskRoute && s.privateWorkbenchPane(pane) {
+				b = []byte(`{"asking":false}`)
+			}
+			if r.Pattern == paneAskRoute {
+				b, err = s.attachApprovalOrigin(b, pane, "sig")
+				if err != nil {
+					return err
+				}
+			}
 			b = suffixIDs(b, machine)
+			if (r.URL.Path == "/api/agents" || r.URL.Path == nodeLaunchAgentPath) && r.Method == http.MethodPost &&
+				(resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted) {
+				var launched struct {
+					PaneID string `json:"pane_id"`
+				}
+				if json.Unmarshal(b, &launched) == nil && launched.PaneID != "" {
+					s.seen.attachDB(s.supDB())
+					s.seen.RecordStart(launched.PaneID, s.seen.clock())
+				}
+			}
+			if len(b) >= 1024 && resp.Header.Get("Content-Encoding") == "" && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				var gzBuf bytes.Buffer
+				gz, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+				if _, err := gz.Write(b); err == nil && gz.Close() == nil && gzBuf.Len() < len(b) {
+					b = gzBuf.Bytes()
+					resp.Header.Set("Content-Encoding", "gzip")
+					resp.Header.Add("Vary", "Accept-Encoding")
+				}
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(b))
 			resp.ContentLength = int64(len(b))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errNodeLaunchUnsupported) {
+				writeJSON(w, 502, map[string]any{"error": "这台电脑需要更新 Collie 才能核对启动目录（" + machine + "）"})
+				return
+			}
+			if errors.Is(err, errMissingNodeRoute) {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				legacy(w, r)
+				return
+			}
+			if r.Context().Err() == nil && s.serveCachedReaderFile(w, reader.key) {
+				return
+			}
 			writeJSON(w, 502, map[string]any{"error": "转发到 " + machine + " 失败：" + err.Error()})
 		},
 	}
 	rp.ServeHTTP(w, r)
-}
-
-// ---------------------------------------------------------------- devices and pairing
-
-// A Device is something allowed in: a phone or browser (cookie) or a computer
-// running `collie node` (bearer token, may also use the CLI).
-type Device struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"` // "browser" | "machine"
-	Name      string    `json:"name"`
-	OS        string    `json:"os,omitempty"`
-	Hash      string    `json:"hash"`
-	CreatedAt time.Time `json:"created_at"`
-	LastSeen  time.Time `json:"last_seen"`
-}
-
-type pairCode struct {
-	kind    string
-	expires time.Time
-}
-
-type Auth struct {
-	db     *sql.DB
-	master string
-
-	mu      sync.Mutex
-	devices map[string]*Device // by hash
-	codes   map[string]pairCode
-	dirty   bool
-}
-
-func newAuth(db *sql.DB, master string) *Auth {
-	a := &Auth{db: db, master: master, devices: map[string]*Device{}, codes: map[string]pairCode{}}
-	var raw string
-	if db.QueryRow(`SELECT v FROM kv WHERE k='devices'`).Scan(&raw) == nil {
-		var list []*Device
-		json.Unmarshal([]byte(raw), &list)
-		for _, d := range list {
-			a.devices[d.Hash] = d
-		}
-	}
-	return a
-}
-
-func hashToken(t string) string { h := sha256.Sum256([]byte(t)); return hex.EncodeToString(h[:]) }
-
-func randomToken() string {
-	b := make([]byte, 24)
-	rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-// who identifies a token: the master token, a device, or nothing.
-func (a *Auth) who(token string) (master bool, d *Device) {
-	if token == "" {
-		return false, nil
-	}
-	x, y := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(a.master))
-	if subtle.ConstantTimeCompare(x[:], y[:]) == 1 {
-		return true, nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	d = a.devices[hashToken(token)]
-	if d != nil && time.Since(d.LastSeen) > time.Minute {
-		d.LastSeen = time.Now()
-		a.dirty = true
-	}
-	return false, d
-}
-
-func (a *Auth) newCode(kind string) (string, time.Time) {
-	b := make([]byte, 5)
-	rand.Read(b)
-	code := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b) // 8 chars
-	exp := time.Now().Add(10 * time.Minute)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for c, p := range a.codes {
-		if time.Now().After(p.expires) {
-			delete(a.codes, c)
-		}
-	}
-	a.codes[code] = pairCode{kind, exp}
-	return code, exp
-}
-
-// redeem turns a one-time code into a device with its own token.
-func (a *Auth) redeem(code, kind, name, osName string) (*Device, string, error) {
-	code = strings.ToUpper(strings.TrimSpace(code))
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	p, ok := a.codes[code]
-	if !ok || time.Now().After(p.expires) {
-		return nil, "", fmt.Errorf("配对码无效或已过期")
-	}
-	if p.kind != kind {
-		return nil, "", fmt.Errorf("这个配对码不是给%s用的", map[string]string{"browser": "手机或浏览器", "machine": "电脑"}[kind])
-	}
-	delete(a.codes, code)
-	token := randomToken()
-	d := &Device{ID: a.uniqueID(kind, name), Kind: kind, Name: name, OS: osName, Hash: hashToken(token), CreatedAt: time.Now(), LastSeen: time.Now()}
-	a.devices[d.Hash] = d
-	a.dirty = true
-	return d, token, nil
-}
-
-var slugRe = regexp.MustCompile(`[^a-z0-9-]+`)
-
-func (a *Auth) uniqueID(kind, name string) string {
-	base := strings.Trim(slugRe.ReplaceAllString(strings.ToLower(name), "-"), "-")
-	if len(base) > 20 {
-		base = base[:20]
-	}
-	if base == "" {
-		base = kind
-	}
-	taken := map[string]bool{}
-	for _, d := range a.devices {
-		taken[d.ID] = true
-	}
-	id := base
-	for i := 2; taken[id]; i++ {
-		id = fmt.Sprintf("%s-%d", base, i)
-	}
-	return id
-}
-
-func (a *Auth) list() []Device {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	out := []Device{}
-	for _, d := range a.devices {
-		out = append(out, *d)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out
-}
-
-func (a *Auth) remove(id string) *Device {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for h, d := range a.devices {
-		if d.ID == id {
-			delete(a.devices, h)
-			a.dirty = true
-			return d
-		}
-	}
-	return nil
-}
-
-func (a *Auth) save() {
-	a.mu.Lock()
-	if !a.dirty {
-		a.mu.Unlock()
-		return
-	}
-	list := make([]*Device, 0, len(a.devices))
-	for _, d := range a.devices {
-		list = append(list, d)
-	}
-	a.dirty = false
-	a.mu.Unlock()
-	b, _ := json.Marshal(list)
-	if _, err := a.db.Exec(`INSERT INTO kv(k,v) VALUES('devices',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
-		log.Printf("save devices: %v", err)
-	}
 }
 
 // ---------------------------------------------------------------- addresses
@@ -344,238 +338,10 @@ func lanAddresses(port int, extra []string) []string {
 	return out
 }
 
-// ---------------------------------------------------------------- hub endpoints
-
-func (s *Server) hubRoutes(mux *http.ServeMux) {
-	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
-	mux.HandleFunc("POST /api/pair", s.pair)
-	mux.HandleFunc("GET /api/node/connect", s.nodeConnect)
-	api("POST /api/pair/new", s.pairNew)
-	api("GET /api/local-app", s.localApp)
-	api("GET /api/qr", s.qr)
-	api("GET /api/devices", s.listDevices)
-	api("GET /api/version", s.getVersion)
-	api("GET /api/history", s.listHistory)
-	api("POST /api/history/{id}/delete", s.deleteHistory)
-	api("POST /api/devices/{id}/delete", s.deleteDevice)
-	api("GET /api/hubs", s.getHubs)
-	api("POST /api/hubs", s.setHubs)
-}
-
-func (s *Server) addresses(r *http.Request) []string {
-	list := lanAddresses(s.port, s.publicURLs)
-	// The address this browser already uses works for it; keep it visible.
-	if r != nil && r.Host != "" {
-		cur := "http://" + r.Host
-		if r.TLS != nil {
-			cur = "https://" + r.Host
-		}
-		found := false
-		for _, a := range list {
-			if a == cur {
-				found = true
-			}
-		}
-		if !found && !strings.HasPrefix(r.Host, "localhost") && !strings.HasPrefix(r.Host, "127.") {
-			list = append([]string{cur}, list...)
-		}
-	}
-	return list
-}
-
-func (s *Server) pairNew(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Kind string `json:"kind"`
-	}
-	decode(w, r, &body)
-	if body.Kind != "machine" {
-		body.Kind = "browser"
-	}
-	code, exp := s.auths.newCode(body.Kind)
-	writeJSON(w, 200, map[string]any{"code": code, "expires": exp, "kind": body.Kind, "addresses": s.addresses(r)})
-}
-
-func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Code string `json:"code"`
-		Kind string `json:"kind"`
-		Name string `json:"name"`
-		OS   string `json:"os"`
-		// Another hub's page keeps the token itself: it can't use our cookie.
-		WantToken bool `json:"want_token"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if body.Kind != "machine" {
-		body.Kind = "browser"
-	}
-	name := strings.TrimSpace(body.Name)
-	if name == "" {
-		name = map[string]string{"browser": "浏览器", "machine": "电脑"}[body.Kind]
-	}
-	if len([]rune(name)) > 40 {
-		name = string([]rune(name)[:40])
-	}
-	d, token, err := s.auths.redeem(body.Code, body.Kind, name, body.OS)
-	if err != nil {
-		time.Sleep(500 * time.Millisecond)
-		writeJSON(w, 401, map[string]any{"error": err.Error()})
-		return
-	}
-	go s.auths.save()
-	if d.Kind == "browser" && !body.WantToken {
-		setTokenCookie(w, r, token)
-		writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID, "token": token})
-}
-
-func setTokenCookie(w http.ResponseWriter, r *http.Request, token string) {
-	const maxAge = 365 * 24 * 3600
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: maxAge, Expires: time.Now().Add(maxAge * time.Second), Secure: r.TLS != nil,
-	})
-}
-
-func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
-	text := r.URL.Query().Get("text")
-	if text == "" || len(text) > 512 {
-		http.Error(w, "bad text", 400)
-		return
-	}
-	png, err := qrcode.Encode(text, qrcode.Medium, 512)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "private, max-age=600")
-	w.Write(png)
-}
-
-func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
-	machines := map[string]Machine{}
-	for _, m := range s.herdr.Machines() {
-		machines[m.ID] = m
-	}
-	type view struct {
-		Device
-		Online  bool     `json:"online"`
-		Current bool     `json:"current"`
-		Home    string   `json:"home,omitempty"`
-		Version string   `json:"version,omitempty"`
-		Agents  []string `json:"agents"`
-	}
-	_, me := s.identity(r)
-	out := []view{}
-	for _, d := range s.auths.list() {
-		v := view{Device: d}
-		v.Hash = ""
-		if m, ok := machines[d.ID]; ok && d.Kind == "machine" {
-			v.Online, v.Home, v.Version, v.Agents = m.Online, m.Home, m.Version, m.Agents
-		}
-		v.Current = me != nil && me.ID == d.ID
-		out = append(out, v)
-	}
-	local := s.herdr.Machines()[0]
-	_, herdrErr := s.herdr.local.conn.call(r.Context(), "workspace.list", nil)
-	writeJSON(w, 200, map[string]any{
-		"devices":   out,
-		"hub":       map[string]any{"name": local.Name, "home": local.Home, "herdr": herdrErr == nil, "version": version, "agents": localAgents(local.Home, true)},
-		"addresses": s.addresses(r),
-		"latest":    latestVersion(true),
-	})
-}
-
-func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
-	d := s.auths.remove(r.PathValue("id"))
-	if d == nil {
-		writeJSON(w, 404, map[string]any{"error": "not found"})
-		return
-	}
-	if d.Kind == "machine" {
-		s.herdr.detach(d.ID, nil)
-	}
-	go s.auths.save()
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// nodeConnect upgrades a computer's connection into a multiplexed tunnel.
-// The hub opens streams on it: "herdr" reaches that computer's herdr socket,
-// "http" its node API (chat, screens, directories, launching).
-func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
-	_, d := s.identity(r)
-	if d == nil || d.Kind != "machine" {
-		writeJSON(w, 401, map[string]any{"error": "unauthorized"})
-		return
-	}
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "collie-node") {
-		writeJSON(w, 400, map[string]any{"error": "upgrade required"})
-		return
-	}
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		writeJSON(w, 500, map[string]any{"error": "no hijack"})
-		return
-	}
-	conn, buf, err := hj.Hijack()
-	if err != nil {
-		return
-	}
-	buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: collie-node\r\nConnection: Upgrade\r\n\r\n")
-	if err := buf.Flush(); err != nil {
-		conn.Close()
-		return
-	}
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.KeepAliveInterval = 15 * time.Second
-	sess, err := yamux.Client(&bufConn{Conn: conn, r: buf.Reader}, cfg)
-	if err != nil {
-		conn.Close()
-		return
-	}
-	open := func() (net.Conn, error) { return sess.Open() }
-	httpDial := streamDialer(open, "http")
-	m := &Machine{
-		ID: d.ID, Name: d.Name, OS: r.Header.Get("X-Collie-OS"), Home: r.Header.Get("X-Collie-Home"),
-		Bin: r.Header.Get("X-Collie-Bin"), Version: r.Header.Get("X-Collie-Version"), Agents: parseAgentsHeader(r.Header.Get("X-Collie-Agents")), Online: true, Since: time.Now(),
-		conn: &herdrConn{dial: streamDialer(open, "herdr")},
-		client: &http.Client{Transport: &http.Transport{
-			DialContext:         func(ctx context.Context, _, _ string) (net.Conn, error) { return httpDial(ctx) },
-			MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 0,
-		}},
-		close: func() { sess.Close() },
-	}
-	if n := strings.TrimSpace(r.Header.Get("X-Collie-Name")); n != "" {
-		m.Name = n
-	}
-	m.ip, _, _ = net.SplitHostPort(r.RemoteAddr)
-	if u := r.Header.Get("X-Collie-UI"); strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://localhost:") {
-		m.ui = u
-	}
-	s.herdr.attach(m)
-	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
-	<-sess.CloseChan()
-	s.herdr.detach(m.ID, m)
-	log.Printf("node %s disconnected", m.ID)
-}
-
-// bufConn reads through the bufio.Reader that may already hold tunnel bytes.
-type bufConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (c *bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
-
 // identity reports who made a request: the master token or a paired device.
 func (s *Server) identity(r *http.Request) (master bool, d *Device) {
 	var got string
-	if c, err := r.Cookie(cookieName); err == nil {
+	if c, err := r.Cookie(cookieName); err == nil && cookieAllowed(r) {
 		got = c.Value
 	} else if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		got = strings.TrimPrefix(h, "Bearer ")
@@ -590,6 +356,33 @@ func (s *Server) identity(r *http.Request) (master bool, d *Device) {
 		return got != "" && subtle.ConstantTimeCompare(x[:], y[:]) == 1, nil
 	}
 	return s.auths.who(got)
+}
+
+// cookieAllowed reports whether the cookie may sign this request. A page on
+// any subdomain of our site (another app the person runs, or a pinned
+// workbench page) gets our SameSite=Lax cookie sent along; CORS hides the
+// answer from it, but a POST has already done its work. So a request that
+// changes something counts the cookie only when it comes from our own page.
+// Tokens in Authorization (the CLI, nodes, other hubs) are not affected.
+// Sec-Fetch-Site comes from the browser itself and still holds when a proxy
+// in front drops the port from Host.
+func cookieAllowed(r *http.Request) bool {
+	if r.Header.Get("Origin") == "null" {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if r.Header.Get("Sec-Fetch-Site") == "same-origin" {
+		return true
+	}
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return false
+	}
+	u, err := url.Parse(o)
+	return err == nil && u.Host == r.Host
 }
 
 // pairURL is what a phone opens after scanning.

@@ -25,7 +25,7 @@ import (
 // say which computers run an older Collie. The release page's redirect
 // (…/releases/latest → …/tag/vX.Y.Z) needs no API token or rate limit.
 
-const repo = "lihuanyu0w0/collie"
+const repo = "TaoSama/duomu"
 
 var (
 	selfUpdateMu   sync.Mutex
@@ -39,11 +39,39 @@ var (
 	}
 	execUpdated = func(exe string) {
 		time.Sleep(800 * time.Millisecond)
-		err := syscall.Exec(exe, os.Args, os.Environ())
+		err := syscall.Exec(exe, os.Args, append(os.Environ(), updatedEnv+"=1"))
 		log.Printf("restart after update: %v", err) // only reached if exec failed
 		os.Exit(1)
 	}
 )
+
+// updatedEnv marks a collie an update exec'd into its old process.
+const updatedEnv = "COLLIE_UPDATED"
+
+// reapInherited waits for the children the collie before an update left this
+// process (sampling programs, herdr): nothing here knows them, so each would
+// stay a zombie once it ends. Run first, while no child is this collie's.
+func reapInherited() {
+	if os.Getenv(updatedEnv) == "" {
+		return
+	}
+	os.Unsetenv(updatedEnv)
+	ps, err := listProcs()
+	if err != nil {
+		log.Printf("children before update: %v", err)
+		return
+	}
+	for pid, p := range ps {
+		if p.ppid == os.Getpid() {
+			go func() {
+				// ECHILD: ps itself, already waited for
+				if _, err := syscall.Wait4(pid, nil, 0, nil); err != nil && err != syscall.ECHILD {
+					log.Printf("child %d before update: %v", pid, err)
+				}
+			}()
+		}
+	}
+}
 
 var latestRel struct {
 	sync.Mutex
@@ -92,22 +120,35 @@ func refreshLatest() {
 }
 
 func fetchLatestTag() string {
+	tag := ""
 	c := &http.Client{
-		Timeout:       20 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if i := strings.LastIndex(req.URL.Path, "/tag/"); i >= 0 {
+				if t := req.URL.Path[i+5:]; parseVersion(t) != nil {
+					tag = t
+					return http.ErrUseLastResponse
+				}
+			}
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
 	}
 	resp, err := c.Head(releaseRepoURL + "/releases/latest")
 	if err != nil {
-		return ""
+		return tag
 	}
 	resp.Body.Close()
-	loc := resp.Header.Get("Location")
-	i := strings.LastIndex(loc, "/tag/")
-	if i < 0 {
-		return ""
+	if tag != "" {
+		return tag
 	}
-	if t := loc[i+5:]; parseVersion(t) != nil {
-		return t
+	loc := resp.Header.Get("Location")
+	if i := strings.LastIndex(loc, "/tag/"); i >= 0 {
+		if t := loc[i+5:]; parseVersion(t) != nil {
+			return t
+		}
 	}
 	return ""
 }
@@ -148,19 +189,46 @@ func outdated(have, latest string) bool {
 	return false
 }
 
+// versionMachine: a computer's collie, as "update all" needs it.
+type versionMachine struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Version  string `json:"version,omitempty"`
+	Local    bool   `json:"local"`
+	Online   bool   `json:"online"`
+	Outdated bool   `json:"outdated"`
+}
+
+// getVersion: the latest release and which computers run an older one.
+// ?refresh=1 asks GitHub first, so a release out minutes ago counts.
 func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
-	latest := latestVersion(false)
-	var old []string
-	for _, m := range s.herdr.Machines() {
-		v := m.Version
-		if m.Local {
-			v = version
-		}
-		if (m.Local || m.Online) && outdated(v, latest) {
-			old = append(old, m.Name)
+	// Not through refreshLatest: it skips a check while one is under way, and
+	// this answer must have the newest tag. A check moments ago will do.
+	latestRel.Lock()
+	fresh := time.Since(latestRel.checked) < 30*time.Second
+	latestRel.Unlock()
+	if r.URL.Query().Get("refresh") == "1" && !fresh {
+		if t := fetchLatestTag(); t != "" {
+			latestRel.Lock()
+			latestRel.tag, latestRel.checked = t, time.Now()
+			latestRel.Unlock()
 		}
 	}
-	writeJSON(w, 200, map[string]any{"version": version, "latest": latest, "outdated": old})
+	latest := latestVersion(false)
+	old := []string{}
+	machines := []versionMachine{}
+	for _, m := range s.herdr.Machines() {
+		vm := versionMachine{ID: m.ID, Name: m.Name, Version: m.Version, Local: m.Local, Online: m.Local || m.Online}
+		if m.Local {
+			vm.Version = version
+		}
+		if vm.Online && outdated(vm.Version, latest) {
+			vm.Outdated = true
+			old = append(old, m.Name)
+		}
+		machines = append(machines, vm)
+	}
+	writeJSON(w, 200, map[string]any{"version": version, "latest": latest, "outdated": old, "machines": machines})
 }
 
 // selfUpdate replaces this computer's collie with the latest release and
@@ -181,7 +249,11 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "这台的 collie 是从源码编译的（" + version + "），在源码里 git pull 后重新编译来更新"})
 		return
 	}
-	latest := fetchLatestTag()
+	// The hub's tag may be up to an hour old: only take it when it is news here.
+	latest := strings.TrimSpace(r.URL.Query().Get("tag"))
+	if parseVersion(latest) == nil || !outdated(version, latest) {
+		latest = fetchLatestTag()
+	}
 	if latest == "" {
 		writeJSON(w, 502, map[string]any{"error": "查不到最新版本：这台电脑连不上 github.com？"})
 		return

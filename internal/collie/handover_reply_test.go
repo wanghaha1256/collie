@@ -28,6 +28,28 @@ func isolateHistory(t *testing.T) {
 	})
 }
 
+func TestAutomaticHandoverPromptFailureNotifiesSubscribers(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	f := newFakeHerdr(t)
+	sp := newRouterTestSuper(t, f)
+	sp.st.Settings.RotatePct = 1
+	pane := f.add("wOld", routerLabel, routerName, "claude", sp.routerDir())
+	appendFile(t, filepath.Join(sp.s.home, ".claude", "projects", "router", "old-session.jsonl"),
+		claudeUsageLine("message", time.Now().Format(time.RFC3339Nano), 2000000, 0, 0, 0))
+	f.promptError = &HerdrError{Code: "agent_blocked", Message: "test prompt rejected"}
+	updates := make(chan struct{}, 2)
+	sp.subs[updates] = true
+
+	sp.checkHandover(context.Background(), map[string]liveAgent{
+		routerName: {Pane: pane, Kind: "claude", Status: "idle", Session: "old-session"},
+	}, map[string]bool{"": true}, false)
+
+	if f.count("agent.prompt") != 1 || sp.handover != nil || len(updates) != 2 {
+		t.Fatalf("expected start and failure notifications; prompts=%d handover=%+v updates=%d",
+			f.count("agent.prompt"), sp.handover, len(updates))
+	}
+}
+
 func TestFinishHandoverLinksHistory(t *testing.T) {
 	isolateHistory(t)
 	dir := t.TempDir()
@@ -42,13 +64,12 @@ func TestFinishHandoverLinksHistory(t *testing.T) {
 		s:    srv,
 		db:   db,
 		dir:  dir,
-		st:   defaultState(dir),
+		st:   defaultState(),
 		subs: map[chan struct{}]bool{},
 		handover: &handover{
 			at:      time.Date(2026, 11, 23, 16, 20, 0, 0, time.Local),
 			kind:    "claude",
 			session: "sess-handover-1",
-			pct:     65,
 		},
 		routerUsage: ctxUsage{Used: 130000, Window: 200000},
 	}
@@ -106,7 +127,7 @@ func TestReplyOptionsStoreDBAndAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := loadState(db, dir)
+	st, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +196,7 @@ func TestReplyOptionsStoreDBAndAPI(t *testing.T) {
 
 	// Flush to SQLite, reload fresh state, and verify round-trip persistence.
 	sp.flush()
-	reloaded, err := loadState(db, dir)
+	reloaded, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +226,7 @@ func TestReplyOptionsStoreDBAndAPI(t *testing.T) {
 func TestLarkNotifyOptionsInQuietMode(t *testing.T) {
 	sent := fakeLark(t)
 	sp := &Super{
-		st:   defaultState("/home/x"),
+		st:   defaultState(),
 		subs: map[chan struct{}]bool{},
 	}
 	sp.st.Settings.NotifyLark = true
@@ -228,10 +249,19 @@ func TestLarkNotifyOptionsInQuietMode(t *testing.T) {
 		t.Fatal("reply with options did not notify")
 	}
 	got := string(b)
-	for _, want := range []string{`"template":"orange"`, "Collie · 需要你", "可选：「修并升级」 · 「先只改本地」"} {
+	for _, want := range []string{`"template":"orange"`, "Collie · 需要你", "Collie 需要你选：修并升级 / 先只改本地", "本地改好了，要现在发版升级吗？"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
+	}
+}
+
+func TestCleanOptionsKeepsWholeText(t *testing.T) {
+	long := strings.Repeat("先在本地修好再发版升级所有电脑，", 4) // 64 characters, 192 bytes
+	got := cleanOptions([]string{"  修并\n升级 ", long, "修并 升级", "", strings.Repeat("长", 300)})
+	want := []string{"修并 升级", long, strings.Repeat("长", maxOptionRunes)}
+	if !slices.Equal(got, want) {
+		t.Errorf("cleanOptions = %q", got)
 	}
 }
 
@@ -322,7 +352,7 @@ func TestCLIReplyOptParsingAndCall(t *testing.T) {
 func TestLarkNotifyCheckInQuietMode(t *testing.T) {
 	sent := fakeLark(t)
 	sp := &Super{
-		st:   defaultState("/home/x"),
+		st:   defaultState(),
 		subs: map[chan struct{}]bool{},
 	}
 	sp.st.Settings.NotifyLark = true

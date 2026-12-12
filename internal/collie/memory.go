@@ -1,8 +1,10 @@
 package collie
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,9 +22,9 @@ const memoryLayout = `memory/
                     and what finished work taught: where data lives, the command or query
                     that worked, pitfalls, where results are. One file per project or
                     data set (book-df.md, shop-api.md) by default; machines.md for
-                    computers; agents.md for which agent and model works where, what
-                    each is good at, how they fail; a how-to that spans projects gets
-                    its own. Facts that change (quotas, outages, how far a job has got)
+                    computers; agents.md for agent/model availability, machine-specific
+                    workarounds and explicit user preferences; a how-to that spans
+                    projects gets its own. Facts that change (quotas, outages, how far a job has got)
                     carry a date: "（截至 11-19）". Read when relevant; add a line to
                     index.md for each new file.
   tasks/<slug>.md   one file per piece of open work: goal, thread id, agents on it,
@@ -30,6 +32,8 @@ const memoryLayout = `memory/
   tasks/done/       finished or abandoned tasks, moved here with a last line on how they ended.
   messages.md       what you recently told the human, kept up to date by the hub. Read
                     every session, to build on what you already said.
+  ledger.json       unfinished human requests and decisions they settled. Read on demand
+                    through the ledger CLI; never loaded up front.
 Store only what can't be looked up again: pointers (paths, thread ids, URLs), not copies.`
 
 func (sp *Super) memDir() string { return filepath.Join(sp.routerDir(), "memory") }
@@ -52,28 +56,7 @@ func (sp *Super) ensureMemory() {
 		}
 	}
 	sp.writeMessages()
-}
-
-// recentMessages is how many of Collie's replies messages.md keeps: enough
-// not to repeat itself after a restart; older ones are in the chat history.
-const recentMessages = 10
-
-// writeMessages records Collie's recent replies to the human.
-func (sp *Super) writeMessages() {
-	sp.mu.Lock()
-	var lines []string
-	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
-		e := sp.st.Entries[i]
-		if e.Role == "collie" {
-			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, clip(oneLine(e.Text), 240)))
-		}
-	}
-	sp.mu.Unlock()
-	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
-		lines[i], lines[j] = lines[j], lines[i]
-	}
-	body := "# What Collie recently told the human (written by the hub, oldest first)\n\n" + strings.Join(lines, "\n") + "\n"
-	os.WriteFile(filepath.Join(sp.memDir(), "messages.md"), []byte(body), 0o600)
+	sp.refreshTaskIndex()
 }
 
 // openTasks lists memory/tasks/*.md (not done/).
@@ -81,7 +64,9 @@ func (sp *Super) openTasks() []string {
 	m, _ := filepath.Glob(filepath.Join(sp.memDir(), "tasks", "*.md"))
 	out := []string{}
 	for _, p := range m {
-		out = append(out, filepath.Base(p))
+		if !strings.EqualFold(filepath.Base(p), filepath.Base(taskIndexPath)) || !sp.hasGeneratedTaskIndex(filepath.Join("tasks", filepath.Base(p))) {
+			out = append(out, filepath.Base(p))
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -114,57 +99,75 @@ func (sp *Super) messagesSize() int64 {
 	return 0
 }
 
-// loadedSize is everything a session reads up front (upFrontSize + messages.md), in bytes.
-func (sp *Super) loadedSize() int64 {
-	return sp.upFrontSize() + sp.messagesSize()
-}
-
 func (sp *Super) legacyMemory() bool {
 	return isFile(filepath.Join(sp.routerDir(), "memory.md"))
 }
 
-const migrateNote = "memory.md (and memory-archive.md, if present) are the old single-file memory. Move their contents into memory/ as laid out in ROUTER.md (instructions, notes with an index, one file per open task, finished work to tasks/done/), then delete those two files."
-
 // sessionStart is the preamble of a fresh session's first prompt.
 func (sp *Super) sessionStart() string {
-	var b strings.Builder
-	b.WriteString("[collie] Session start. Read ROUTER.md, then memory/instructions.md, memory/notes/index.md, memory/messages.md")
-	if t := sp.openTasks(); len(t) > 0 {
-		fmt.Fprintf(&b, " and the open tasks in memory/tasks/ (%s)", strings.Join(t, ", "))
-	} else {
-		b.WriteString(" (memory/tasks/ is empty: no open work)")
+	return sessionStartText(sp.openTasks(), sp.legacyMemory(), sp.upFrontSize())
+}
+
+func missingMemRoot(root string, err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) && pathErr.Path == root && errors.Is(err, fs.ErrNotExist)
+}
+
+type memReadError struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+func memWalkFailure(root, path string, walkErr error) (memReadError, error) {
+	relRaw, err := filepath.Rel(root, path)
+	if err != nil {
+		return memReadError{}, err
 	}
-	b.WriteString(". Then handle the events below.\n")
-	if sp.legacyMemory() {
-		b.WriteString("Also read memory.md. " + migrateNote + " Do that once these events are handled.\n")
-	} else if n := sp.upFrontSize(); n > upFrontBudget*2 {
-		fmt.Fprintf(&b, "The up-front files (instructions, notes/index.md, open tasks) are %d KB, a lot for every session: once these events are handled, bring them to ~%d KB (detail into notes/, finished work into tasks/done/).\n", n/1024, upFrontBudget/1024)
+	rel := filepath.ToSlash(relRaw)
+	if rel == "." || rel == "tasks" || isTaskMemRel(rel) {
+		return memReadError{}, walkErr
 	}
-	return b.String()
+	log.Printf("collie: read memory %s: %v", rel, walkErr)
+	return memReadError{Path: rel, Error: fmt.Sprintf("无法读取 %s 目录，请重试", rel)}, nil
 }
 
 // memFiles lists the memory directory for the web UI (relative paths).
-func (sp *Super) memFiles() []*memFile {
-	var out []*memFile
+func (sp *Super) memFiles() (out []*memFile, readErrors []memReadError, err error) {
 	root := sp.memDir()
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			failure, fatal := memWalkFailure(root, p, err)
+			if fatal != nil {
+				return fatal
+			}
+			readErrors = append(readErrors, failure)
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(p, ".md") {
 			return nil
 		}
 		if f := readMemFile(p); f != nil {
-			rel, _ := filepath.Rel(root, p)
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
 			f.Name = filepath.ToSlash(rel)
-			out = append(out, f)
+			if !isGeneratedTaskIndex(f.Name, f.Text) {
+				out = append(out, f)
+			}
 		}
 		return nil
 	})
+	if walkErr != nil && !missingMemRoot(root, walkErr) {
+		return nil, nil, walkErr
+	}
 	for _, name := range []string{"memory.md", "memory-archive.md"} {
 		if f := readMemFile(filepath.Join(sp.routerDir(), name)); f != nil {
 			f.Name, f.Legacy = name, true
 			out = append(out, f)
 		}
 	}
-	return out
+	return out, readErrors, nil
 }
 
 // memoryRules lets Collie (and its dream session, which nobody watches) keep

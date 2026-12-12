@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +35,7 @@ import (
 //	"herdr" — piped straight to this computer's herdr socket
 //	"http"  — this computer's own pane API: chat transcripts, screens,
 //	          directories, launching agents
+//	"ext"   — an extension that runs here (ext_proc.go)
 type nodeConfig struct {
 	Hub   string `json:"hub"`
 	ID    string `json:"id"`
@@ -60,7 +64,7 @@ func runNode(args []string) {
 	name := fs.String("name", host, "how this computer is shown on the hub")
 	pairOnly := fs.Bool("pair-only", false, "join the hub and exit (a service runs `collie node` afterwards)")
 	ui := fs.String("ui", envOr("COLLIE_UI", defaultLocalUI), "serve the hub's web UI on this computer at this address (off: don't)")
-	sock := fs.String("socket", envOr("HERDR_SOCKET_PATH", filepath.Join(home, ".config/herdr/herdr.sock")), "herdr API socket")
+	sock := fs.String("socket", envOr("HERDR_SOCKET_PATH", defaultHerdrSocket(home)), "herdr API socket")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: collie node --hub <address> --code <pairing code>   (first time)\n       collie node                                          (afterwards)\n\n")
 		fs.PrintDefaults()
@@ -106,16 +110,25 @@ func runNode(args []string) {
 	}
 	bin = stableBin(bin, collieDir())
 	srv := &Server{herdr: newHerdr(*sock, host, home), home: home, node: true}
+	defer srv.previews.close()
+	srv.herdr.logged = srv.promptLogged
 	api := srv.NodeRoutes()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	nodeUI = startLocalUI(ctx, *ui, cfg.Hub)
+	go maintainCodexCache(ctx)
+	nodeUI = startLocalUI(ctx, *ui, cfg.Hub, srv, api)
+	publishNodeUI(strings.TrimRight(cfg.Hub, "/"), nodeUI)
+	defer publishNodeUI("", "")
+	srv.sysmon = startSysmon(ctx, home)
+	srv.sysmon.enableMemSnapshots(collieDir(), "node")
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := nodeSession(ctx, cfg, *name, home, bin, *sock, api)
 		if errors.Is(err, errRevoked) {
+			publishNodeUI("", "")
+			srv.previews.close()
 			fmt.Fprintln(os.Stderr, "hub 拒绝了这台电脑（可能已在设备列表里移除）。重新配对：collie node --hub", cfg.Hub, "--code <新配对码>")
 			os.Exit(1)
 		}
@@ -142,10 +155,8 @@ func pairNode(hub, code, name string) (nodeConfig, error) {
 		hub = "http://" + hub
 	}
 	body, _ := json.Marshal(map[string]string{"code": code, "kind": "machine", "name": name, "os": runtime.GOOS + "/" + runtime.GOARCH})
-	// Dial the hub directly, as nodeSession does: a sandbox's http_proxy
-	// usually can't reach a hub on the private network and answers 502.
-	direct := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	resp, err := direct.Post(hub+"/api/pair", "application/json", bytes.NewReader(body))
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: hubProxy}}
+	resp, err := client.Post(hub+"/api/pair", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nodeConfig{}, fmt.Errorf("连不上 hub %s：%v", hub, err)
 	}
@@ -164,7 +175,7 @@ func pairNode(hub, code, name string) (nodeConfig, error) {
 			if sv := resp.Header.Get("Server"); sv != "" {
 				out.Error += "（Server: " + sv + "）"
 			}
-			out.Error += "。这台机器可能连不到 " + hub + "，试试 curl --noproxy '*' " + hub + "（能打开 hub 页面才对）"
+			out.Error += "。这台机器可能连不到 " + hub + "，试试 curl " + hub + "（能打开 hub 页面才对）"
 		}
 		return nodeConfig{}, errors.New(out.Error)
 	}
@@ -178,66 +189,96 @@ func pairNode(hub, code, name string) (nodeConfig, error) {
 
 var errRevoked = errors.New("revoked")
 
-func nodeSession(ctx context.Context, cfg nodeConfig, name, home, bin, sock string, api http.Handler) error {
-	u, err := url.Parse(cfg.Hub)
+// hubProxy picks the proxy for the hub's address; a variable for tests.
+var hubProxy = http.ProxyFromEnvironment
+
+// dialHub opens the TCP connection to the hub at addr, through the HTTP proxy
+// the environment names for it (HTTPS_PROXY / HTTP_PROXY, minus NO_PROXY),
+// for networks that only reach the internet that way.
+func dialHub(ctx context.Context, d *net.Dialer, hub *url.URL, addr string) (net.Conn, error) {
+	proxy, err := hubProxy(&http.Request{URL: hub})
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("proxy setting: %w", err)
 	}
-	addr := u.Host
-	if u.Port() == "" {
-		addr = net.JoinHostPort(u.Hostname(), map[string]string{"https": "443"}[u.Scheme])
-		if u.Scheme != "https" {
-			addr = net.JoinHostPort(u.Hostname(), "80")
+	if proxy == nil {
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	paddr := proxy.Host
+	if proxy.Port() == "" {
+		port := "80"
+		if proxy.Scheme == "https" {
+			port = "443"
 		}
+		paddr = net.JoinHostPort(proxy.Hostname(), port)
 	}
-	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	var conn net.Conn
-	if u.Scheme == "https" {
-		conn, err = tls.DialWithDialer(&d, "tcp", addr, &tls.Config{ServerName: u.Hostname()})
-	} else {
-		conn, err = d.DialContext(ctx, "tcp", addr)
-	}
+	conn, err := d.DialContext(ctx, "tcp", paddr)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("proxy %s: %w", paddr, err)
 	}
-	req, _ := http.NewRequest("GET", strings.TrimRight(cfg.Hub, "/")+"/api/node/connect", nil)
-	req.Header.Set("Authorization", "Bearer "+cfg.Token)
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "collie-node")
-	req.Header.Set("X-Collie-Name", name)
-	req.Header.Set("X-Collie-Home", home)
-	req.Header.Set("X-Collie-OS", runtime.GOOS+"/"+runtime.GOARCH)
-	req.Header.Set("X-Collie-Bin", bin)
-	req.Header.Set("X-Collie-Version", version)
-	req.Header.Set("X-Collie-Agents", agentsHeader(localAgents(home, true)))
-	if nodeUI != "" {
-		req.Header.Set("X-Collie-UI", nodeUI)
+	if proxy.Scheme == "https" {
+		conn = tls.Client(conn, &tls.Config{ServerName: proxy.Hostname()})
 	}
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	req := &http.Request{Method: "CONNECT", URL: &url.URL{Opaque: addr}, Host: addr, Header: http.Header{}}
+	if pu := proxy.User; pu != nil {
+		pw, _ := pu.Password()
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(pu.Username()+":"+pw)))
+	}
 	if err := req.Write(conn); err != nil {
 		conn.Close()
-		return err
+		return nil, fmt.Errorf("proxy %s: %w", paddr, err)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		conn.Close()
-		return err
+		return nil, fmt.Errorf("proxy %s: %w", paddr, err)
 	}
-	if resp.StatusCode == 401 {
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
 		conn.Close()
-		return errRevoked
-	}
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		conn.Close()
-		return fmt.Errorf("hub answered %s", resp.Status)
+		return nil, fmt.Errorf("proxy %s: CONNECT %s: %s", paddr, addr, resp.Status)
 	}
 	conn.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &bufConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
+}
 
-	ycfg := yamux.DefaultConfig()
-	ycfg.LogOutput = io.Discard
-	ycfg.KeepAliveInterval = 15 * time.Second
-	sess, err := yamux.Server(&bufConn{Conn: conn, r: br}, ycfg)
+func nodeSession(ctx context.Context, cfg nodeConfig, name, home, bin, sock string, api http.Handler) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.Hub, "/")+nodeConnectPath, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("X-Collie-Name", name)
+	req.Header.Set("X-Collie-Home", home)
+	if realHome := resolveRealHome(home); realHome != "" {
+		req.Header.Set(nodeRealHomeHeader, realHome)
+	}
+	req.Header.Set("X-Collie-OS", runtime.GOOS+"/"+runtime.GOARCH)
+	req.Header.Set("X-Collie-Cores", strconv.Itoa(runtime.NumCPU()))
+	req.Header.Set("X-Collie-Bin", bin)
+	req.Header.Set("X-Collie-Version", version)
+	req.Header.Set(nodeDiagnosticsHeader, "1")
+	req.Header.Set(nodeDiskScanHeader, "1")
+	req.Header.Set(nodeWBPrivateHeader, "1")
+	req.Header.Set(nodeNativeArchivesHeader, "1")
+	req.Header.Set(autoArchiveCheckHeader, "1")
+	req.Header.Set("X-Collie-Agents", agentsHeader(localAgents(home, true)))
+	if nodeUI != "" {
+		req.Header.Set("X-Collie-UI", nodeUI)
+	}
+	conn, err := openNodeTunnel(req, nodeWebSocketUpgrade)
+	if errors.Is(err, errNodeUpgradeRequired) {
+		conn, err = openNodeTunnel(req, nodeUpgradeProtocol)
+	}
+	if err != nil {
+		return err
+	}
+	sess, err := yamux.Server(conn, nodeTunnelConfig())
 	if err != nil {
 		conn.Close()
 		return err
@@ -264,7 +305,7 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, home, bin, sock stri
 				return
 			}
 			switch kind {
-			case "herdr":
+			case nodeStreamHerdr:
 				h, err := dialHerdr(context.Background(), sock)
 				if err != nil {
 					log.Printf("herdr: %v", err)
@@ -275,17 +316,98 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, home, bin, sock stri
 				io.Copy(st, h)
 				h.Close()
 				st.Close()
-			case "http":
+			case nodeStreamHTTP:
 				select {
 				case ln.ch <- st:
 				case <-ln.done:
 					st.Close()
 				}
+			case nodeStreamExt:
+				localExtProcs.serve(st, collieDir())
 			default:
 				st.Close()
 			}
 		}(st)
 	}
+}
+
+var errNodeUpgradeRequired = errors.New(nodeUpgradeRequired)
+
+func openNodeTunnel(req *http.Request, upgrade string) (*bufConn, error) {
+	req.Header.Set("Upgrade", upgrade)
+	req.Header.Del("Sec-WebSocket-Key")
+	req.Header.Del("Sec-WebSocket-Version")
+	var key string
+	if upgrade == nodeWebSocketUpgrade {
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		key = base64.StdEncoding.EncodeToString(nonce[:])
+		req.Header.Set("Sec-WebSocket-Key", key)
+		req.Header.Set("Sec-WebSocket-Version", "13")
+	}
+
+	u := req.URL
+	addr := u.Host
+	if u.Port() == "" {
+		addr = net.JoinHostPort(u.Hostname(), map[string]string{"https": "443"}[u.Scheme])
+		if u.Scheme != "https" {
+			addr = net.JoinHostPort(u.Hostname(), "80")
+		}
+	}
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	conn, err := dialHub(req.Context(), &d, u, addr)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "https" {
+		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname()})
+		hctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		err = tc.HandshakeContext(hctx)
+		cancel()
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		conn = tc
+	}
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := req.Write(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		defer conn.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			var body struct{ Error string }
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if err == nil && json.Unmarshal(data, &body) == nil && body.Error == "unauthorized" {
+				return nil, errRevoked
+			}
+		}
+		// Older hubs explicitly reject unknown upgrade types. Retry once
+		// with the old protocol when the hub sends that response.
+		if upgrade == nodeWebSocketUpgrade && resp.StatusCode == http.StatusBadRequest {
+			var body struct{ Error string }
+			if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Error == nodeUpgradeRequired {
+				return nil, errNodeUpgradeRequired
+			}
+		}
+		return nil, fmt.Errorf("hub answered %s", resp.Status)
+	}
+	if upgrade == nodeWebSocketUpgrade &&
+		(!strings.EqualFold(resp.Header.Get("Upgrade"), upgrade) || !hasConnectionUpgrade(resp.Header) ||
+			resp.Header.Get("Sec-WebSocket-Accept") != nodeWebSocketAccept(key)) {
+		conn.Close()
+		return nil, errors.New("invalid hub WebSocket handshake")
+	}
+	conn.SetDeadline(time.Time{})
+	return &bufConn{Conn: conn, r: br}, nil
 }
 
 // readLine reads one "\n"-terminated header without buffering past it.

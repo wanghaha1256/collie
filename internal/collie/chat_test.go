@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,6 +49,39 @@ func TestClaudeTranscript(t *testing.T) {
 	}
 }
 
+func TestClaudeTurnDone(t *testing.T) {
+	msgs := parse(t, "claude", `{"type":"user","message":{"content":"list files"}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Looking."}]}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"hm"}]}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":1000,"isSidechain":true}
+{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"One file."}]}}
+{"type":"system","subtype":"turn_duration","durationMs":420000}
+{"type":"user","message":{"content":"again"}}
+{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"Looking again."}]}}
+{"type":"assistant","message":{"id":"m3","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"ls"}}]}}
+`)
+	want := []struct {
+		kind string
+		ms   int64
+	}{
+		{"user", 0}, {"assistant", 0}, {"tool", 0}, {"assistant", 420000},
+		{"user", 0}, {"assistant", 0}, {"tool", 0},
+	}
+	if len(msgs) != len(want) {
+		t.Fatalf("got %d messages, want %d", len(msgs), len(want))
+	}
+	for i, m := range msgs {
+		if m.Kind != want[i].kind || m.TurnMS != want[i].ms {
+			t.Errorf("message %d = %+v, want kind %q and duration %d", i, m, want[i].kind, want[i].ms)
+		}
+	}
+	if msgs[3].Text != "One file." || msgs[2].Output != "a" {
+		t.Errorf("answer = %q, tool output = %q", msgs[3].Text, msgs[2].Output)
+	}
+}
+
 func TestCodexTranscript(t *testing.T) {
 	msgs := parse(t, "codex", `{"type":"session_meta","payload":{}}
 {"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}
@@ -59,6 +93,62 @@ func TestCodexTranscript(t *testing.T) {
 `)
 	if len(msgs) != 3 || msgs[0].Text != "list files" || msgs[1].Input != "ls -la" || msgs[1].Output != "a\nb" || msgs[2].Text != "Two files." {
 		t.Fatalf("unexpected: %+v %+v %+v", msgs[0], msgs[1], msgs[len(msgs)-1])
+	}
+}
+
+func TestCodexRunningOutputDoesNotSetToolEndAt(t *testing.T) {
+	msgs := parse(t, "codex", `{"timestamp":"2026-12-08T00:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 10\"}","call_id":"c1"}}
+{"timestamp":"2026-12-08T00:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":{"output":"still running","metadata":{"status":"running"}}}}
+`)
+	if len(msgs) != 1 || !msgs[0].ToolRunning || msgs[0].ToolEndAt != 0 {
+		t.Fatalf("running output must not finish the tool timestamp: %+v", msgs)
+	}
+}
+
+func TestCodexToolEventEndAtSurvivesOutputWithoutTimestamp(t *testing.T) {
+	const ended = "2026-12-08T00:00:02Z"
+	msgs := parse(t, "codex", `{"timestamp":"2026-12-08T00:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"true\"}","call_id":"c1"}}
+{"timestamp":"`+ended+`","type":"event_msg","payload":{"type":"exec_command_end","call_id":"c1","exit_code":0,"aggregated_output":"done"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"done"}}
+`)
+	if len(msgs) != 1 || msgs[0].ToolEndAt != timestampMillis(ended) {
+		t.Fatalf("timestamp-less duplicate output cleared the recorded end: %+v", msgs)
+	}
+}
+
+func TestCodexTurnDone(t *testing.T) {
+	msgs := parse(t, "codex", `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"list files"}]}}
+{"type":"event_msg","payload":{"type":"task_started","started_at":1795596689}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking."}]}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"c1"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"a"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"One file."}]}}
+{"type":"event_msg","payload":{"type":"task_complete","started_at":1795596689,"completed_at":1795596970,"duration_ms":281000}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}
+{"type":"event_msg","payload":{"type":"task_complete","started_at":1795597000,"completed_at":1795597010}}
+`)
+	if len(msgs) != 5 || msgs[3].TurnMS != 281000 {
+		t.Fatalf("unexpected: %+v", msgs)
+	}
+	for i, m := range msgs[:3] {
+		if m.TurnMS != 0 {
+			t.Errorf("msg %d ends a turn: %+v", i, m)
+		}
+	}
+	// A turn with nothing to show leaves the question unmarked.
+	if msgs[4].TurnMS != 0 {
+		t.Errorf("user message ends a turn: %+v", msgs[4])
+	}
+}
+
+func TestAgyTurnDone(t *testing.T) {
+	msgs := parse(t, "agy", `{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-11-25T08:10:00Z","content":"<USER_REQUEST>\nlist files\n</USER_REQUEST>"}
+{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-11-25T08:10:05Z","content":"Looking.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\""}}]}
+{"type":"GENERIC","source":"MODEL","created_at":"2026-11-25T08:10:06Z","content":"Command exited with code 0.\n\nCommand output:\na"}
+{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-11-25T08:14:41Z","content":"One file."}
+`)
+	if len(msgs) != 4 || msgs[1].TurnMS != 0 || msgs[3].TurnMS != 281000 {
+		t.Fatalf("unexpected: %+v", msgs)
 	}
 }
 
@@ -175,7 +265,7 @@ func TestOpenTail(t *testing.T) {
 	full := newTranscript(p, "claude")
 	full.update()
 	tail := newTranscript(p, "claude")
-	tail.openTail()
+	must(t, tail.load(context.Background(), nil, true))
 	if tail.offset != full.offset {
 		t.Fatalf("tail stopped at %d, file ends at %d", tail.offset, full.offset)
 	}
@@ -203,7 +293,7 @@ func TestEarlierMessagesWalkBack(t *testing.T) {
 	os.WriteFile(p, []byte(b.String()), 0o600)
 
 	tr := newTranscript(p, "claude")
-	tr.openTail()
+	must(t, tr.load(context.Background(), nil, true))
 	var got []string
 	for _, m := range tr.view() {
 		got = append(got, m.Text[:7])
@@ -213,7 +303,8 @@ func TestEarlierMessagesWalkBack(t *testing.T) {
 		if pages > 100 {
 			t.Fatal("never reached the top")
 		}
-		msgs, next := earlierMessages(p, "claude", cursor, earlierPage)
+		msgs, next, err := readEarlier(context.Background(), p, "claude", cursor, earlierPage, true)
+		must(t, err)
 		if len(msgs) == 0 || next >= cursor {
 			t.Fatalf("page %d: %d msgs, cursor %d → %d", pages, len(msgs), cursor, next)
 		}
@@ -237,7 +328,7 @@ func TestEarlierCursorShortLog(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "s.jsonl")
 	os.WriteFile(p, []byte(`{"type":"user","message":{"content":"hi"}}`+"\n"), 0o600)
 	tr := newTranscript(p, "claude")
-	tr.openTail()
+	must(t, tr.load(context.Background(), nil, true))
 	if c := tr.earlierCursor(); c != 0 {
 		t.Fatalf("a short log has nothing earlier, got cursor %d", c)
 	}

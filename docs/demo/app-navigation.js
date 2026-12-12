@@ -1,0 +1,451 @@
+collieApp.register(function* (shared) {
+  "use strict";
+  yield {
+    get normHash() { return normHash; },
+    get navCur() { return navCur; }, set navCur(value) { navCur = value; },
+    get navHash() { return navHash; }, set navHash(value) { navHash = value; },
+    get navTrail() { return navTrail; },
+    get fileHistory() { return fileHistory; },
+    get booted() { return booted; }, set booted(value) { booted = value; },
+    get discardForwardFiles() { return discardForwardFiles; },
+    get replaceHash() { return replaceHash; },
+    get prevHistoryHash() { return prevHistoryHash; },
+    get goWbHome() { return goWbHome; },
+    get layerStep() { return layerStep; },
+    get goBack() { return goBack; },
+    get collieEntryLink() { return collieEntryLink; },
+    get openTaskDelivery() { return openTaskDelivery; },
+    get clearDeliveryLink() { return clearDeliveryLink; },
+    get route() { return route; },
+  };
+
+  // ───────────────────────────── routing & scroll restoration
+  // Track in-app history depth on history.state so the header back button pops
+  // back to the exact caller view when available, and falls back inside Collie
+  // on deep links or fresh standalone PWA launches without exiting the app.
+  const normHash = (h) => (!h || h === "#" ? "#/" : h === "#/wb/" ? "#/wb" : h);
+  let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
+  let navHash = normHash(location.hash);
+  const navTrail = new Map([[navCur, navHash]]);
+  const fileHistory = new Map();
+  let booted = false;
+  function discardForwardFiles() {
+    for (const k of fileHistory.keys()) if (k > navCur) fileHistory.delete(k);
+  }
+  function syncHistoryIndex() {
+    if (typeof history.state?.collieIdx === "number") {
+      navCur = history.state.collieIdx;
+    } else {
+      const prev = booted ? navHash : "";
+      discardForwardFiles();
+      navCur = booted ? navCur + 1 : 0;
+      for (const k of navTrail.keys()) if (k > navCur) navTrail.delete(k);
+      history.replaceState({ ...(history.state || {}), collieIdx: navCur, ...(prev ? { colliePrev: prev } : {}) }, "");
+    }
+  }
+  function replaceHash(hash) {
+    history.replaceState({ ...(history.state || {}), collieIdx: navCur }, "", hash);
+    navHash = normHash(hash);
+    navTrail.set(navCur, navHash);
+  }
+  function prevHistoryHash() {
+    if (navCur <= 0) return "";
+    if (navTrail.has(navCur - 1)) return navTrail.get(navCur - 1);
+    return history.state?.colliePrev ? normHash(history.state.colliePrev) : "";
+  }
+  function goWbHome(forceReplace = false, fromModule = false) {
+    const prev = prevHistoryHash();
+    const list = "#/wb/_/modules";
+    const home = "#/wb";
+    const previousParent = [home, list, "#/wb/_/overview", "#/wb/_/settings"].includes(prev);
+    const parent = fromModule ? (previousParent ? prev : list) : home;
+    if (normHash(location.hash) === parent) return;
+    if (!forceReplace && navCur > 0 && prev === parent) {
+      history.back();
+      return;
+    }
+    replaceHash(parent);
+    route();
+  }
+  function fallbackHash() {
+    if (shared.view === "wb" && shared.current) return "#/wb";
+    if (!(0, shared.narrow)()) return "#/collie";
+    if (shared.view === "pane") {
+      const v = (0, shared.find)(shared.current);
+      if (v && (0, shared.isCollieOwned)(v)) return "#/collie";
+    } else if (shared.view === "ext" && shared.extCur?.startsWith("h:")) {
+      const h = shared.hist.find((x) => x.id === shared.extCur.slice(2));
+      if (h && ((0, shared.isRouterHistory)(h) || shared.sup.workers.some((w) => w.name === h.name || (h.session && w.session === h.session)))) return "#/collie";
+    }
+    return "#/";
+  }
+  // A panel opened over the page (a run, a file) adds a step to history
+  // with the same address, so back (a phone's swipe, the browser's button)
+  // closes it and stays on the page. The step carries the panels open in
+  // it, and only those still open: one closed some other way stays closed.
+  function layerStep(add) {
+    const app = (0, shared.$)("#app").classList, st = { ...(history.state || {}) };
+    if (!app.contains("has-file")) delete st.file;
+    if (!app.contains("has-run")) { delete st.run; delete st.runStart; delete st.reader; delete st.readerStart; }
+    if (!st.taskPanel?.layer) delete st.taskPanel; // A task jump belongs to its original chat entry.
+    delete st.closedPane;
+    delete st.inboxMenu;
+    if (st.overlays) st.overlays = (0, shared.overlayHistory)();
+    if (!shared.hdrStatus.openId) delete st.hs;
+    if (!((0, shared.inboxOpen)() && shared.inboxCur)) delete st.inboxConv;
+    if (!st.inboxConv || !shared.inboxLark.opts().topicRoot) delete st.inboxTopic;
+    if (!deliveryLayer) delete st.delivery;
+    const prev = navHash;
+    discardForwardFiles();
+    for (const k of navTrail.keys()) if (k > navCur) navTrail.delete(k);
+    history.pushState({ ...st, ...add, collieIdx: ++navCur, colliePrev: prev }, "", location.hash);
+    navTrail.set(navCur, navHash);
+    (0, shared.syncFileSwipeState)();
+  }
+  function goBack(replaceAtRoot = false) {
+    if (navCur > 0) {
+      history.back();
+      return;
+    }
+    const dest = fallbackHash();
+    if (location.hash === dest || (!location.hash && dest === "#/")) return;
+    if (replaceAtRoot) { replaceHash(dest); route(); }
+    else location.hash = dest;
+  }
+  document.addEventListener("click", (e) => {
+    if (e.target.closest(".back")) { e.preventDefault(); goBack(); return; }
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target.closest('a[href^="#/"]');
+    if (a && a.getAttribute("href") === location.hash) e.preventDefault();
+  });
+
+  const collieEntryLink = /^#\/collie\?entry=(e\d+)$/;
+  const { deliveryLink, deliveryPath } = collieTaskDelivery;
+  let deliveryVisit = null;
+  let deliveryLayer = null;
+  function openTaskDelivery(path, title, panelState) {
+    clearDeliveryLink();
+    if (!(0, shared.narrow)()) {
+      void shared.taskDelivery.open(path, title, panelState);
+      return;
+    }
+    const layer = { path, title, panelState, start: navCur + 1 };
+    layerStep({ delivery: layer });
+    syncDeliveryLayer(layer);
+  }
+  function syncDeliveryLayer(layer) {
+    if (layer && !shared.taskAuthenticated) layer = null;
+    if (layer?.start === deliveryLayer?.start) return;
+    if (deliveryLayer) shared.taskDelivery.reset();
+    deliveryLayer = layer;
+    if (!layer) return;
+    const { path, title, panelState, start } = layer;
+    void shared.taskDelivery.open(path, title, panelState, () => {
+      if (navCur === start && history.state?.delivery?.start === start) history.back();
+    });
+  }
+  function clearDeliveryLink(keepHash = false) {
+    const visit = deliveryVisit;
+    deliveryVisit = null;
+    if (!keepHash && visit?.hash === location.hash) replaceHash("#/collie");
+  }
+  async function syncDeliveryLink(hash) {
+    if (deliveryVisit?.hash === hash) return;
+    if (deliveryVisit) shared.taskDelivery.reset();
+    deliveryVisit = null;
+    if (!deliveryLink.test(hash) || !shared.taskAuthenticated) return;
+    const visit = deliveryVisit = { hash };
+    const current = () => deliveryVisit === visit && location.hash === hash && shared.taskAuthenticated;
+    const finish = (error) => {
+      if (!current()) return;
+      if (error) {
+        (0, shared.toggleTaskPanel)(true);
+        (0, shared.toast)(error, "attn");
+      }
+      const prev = prevHistoryHash();
+      if (prev === "#/collie" || (!error && prev && (0, shared.narrow)())) history.back();
+      else clearDeliveryLink();
+    };
+    const path = deliveryPath(hash);
+    const missing = globalThis.CollieI18n?.t("nav.deliveryMissing") ?? "找不到这项交付。任务可能已归档、已删除或不可见。";
+    let title;
+    try {
+      title = await (path && (0, shared.findDeliveryTitle)(path));
+    } catch {
+      finish(globalThis.CollieI18n?.t("nav.deliveryTaskErr") ?? "暂时无法读取任务列表，请稍后重试。");
+      return;
+    }
+    if (!current()) return;
+    if (!path) finish(globalThis.CollieI18n?.t("nav.deliveryBadPath") ?? "交付链接中的任务路径无效。");
+    else if (!title) finish(missing);
+    else void shared.taskDelivery.open(path, title, undefined, (err) => {
+      finish(err ? [403, 404].includes(err.status) ? missing : (globalThis.CollieI18n?.t("nav.deliveryLoadErr") ?? "暂时无法读取交付，请稍后重试。") : "");
+    });
+  }
+  function route() {
+    if ((0, shared.$)("#app").hidden) return;
+    const prevView = shared.view, prevId = shared.view === "ext" ? shared.extCur : shared.current, prevIdx = navCur;
+    const wasExistingIdx = typeof history.state?.collieIdx === "number";
+    syncHistoryIndex();
+    (0, shared.syncFileSwipeState)();
+    let h = location.hash;
+    navHash = normHash(h);
+    navTrail.set(navCur, navHash);
+    const inboxMenu = history.state?.inboxMenu;
+    if (inboxMenu && shared.inboxLark.consumedForward(inboxMenu) && (0, shared.skipConsumedStep)(prevIdx)) return;
+    (0, shared.closeRouteOverlays)(history.state?.overlays);
+    if (!history.state?.inboxMenu) shared.inboxLark.syncMenu?.();
+    const sharing = collieShare.request(h);
+    void shared.sharePicker.sync(h);
+    if (sharing) {
+      void (0, shared.loadTargetDefault)().then(shared.sharePicker.refresh);
+      h = (0, shared.narrow)() ? "#/" : "#/collie";
+    }
+    let next = null, id = null;
+    const entry = collieEntryLink.exec(h);
+    const delivery = deliveryLink.test(h);
+    syncDeliveryLayer(!delivery && (h === "#/collie" || entry) ? history.state?.delivery : null);
+    void syncDeliveryLink(h);
+    if (h !== "#/collie" && !entry && !delivery) shared.quietChatReveal = "";
+    const autoTabs = new Set(["inbox", "events", "timers", "memory", "kb", "hooks", "settings"]);
+    const devTabs = new Set(["connect", "machines", "stats"]);
+    if (h.startsWith("#/d/")) { (0, shared.openDecision)(h.slice(4)); return; }
+    if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
+    else if (h.startsWith("#/x/")) { next = "ext"; id = decodeURIComponent(h.slice(4)); }
+    else if (h.startsWith("#/h/")) { next = "ext"; id = "h:" + decodeURIComponent(h.slice(4)); }
+    else if (h === "#/file" || h.startsWith("#/file?")) { next = "file"; id = h.slice(6); }
+    else if (h === "#/collie" || entry || delivery) { next = "collie"; id = entry?.[1] || null; }
+    else if (h === "#/auto") next = "auto";
+    else if ((0, shared.inboxLink)(h, { extension: true })) { next = "auto"; id = h; }
+    else if (h.startsWith("#/auto/")) { next = "auto"; id = h.slice(7); }
+    else if (h === "#/devices") next = "devices";
+    else if (h.startsWith("#/devices/")) { next = "devices"; id = h.slice(10); }
+    else if (h === "#/prefs") next = "prefs";
+    else if (h === "#/changelog") next = "changelog";
+    else if ((h === "#/wb" || h.startsWith("#/wb/")) && (0, shared.wbOn)()) { next = "wb"; id = decodeURIComponent(h.slice(5)); }
+    else if (h === "#/kb" || h.startsWith("#/kb/")) {
+      // The KB lives inside Automation as a conditional tab; send every legacy
+      // top-level KB link to its new home, bouncing back when it is switched off.
+      if (typeof shared.kbOn === "function" && (0, shared.kbOn)()) {
+        const sub = h === "#/kb" ? "" : decodeURIComponent(h.slice(5).replace(/^\/+/, ""));
+        const dest = sub === "map" ? "#/auto/kb/map"
+          : sub === "rules" || sub === "review" ? "#/auto/settings"
+          : "#/auto/kb";
+        replaceHash(dest);
+        route();
+        return;
+      }
+      replaceHash("#/collie");
+      route();
+      return;
+    }
+    else if (!(0, shared.narrow)()) {
+      // Desktop has no empty home: reopen where you were on fresh launch, else Collie.
+      let dest = "#/collie";
+      if (!booted && !h) {
+        const last = shared.store.get("last", "#/collie");
+        const ok = last.startsWith("#/p/") ? !!(0, shared.find)(decodeURIComponent(last.slice(4))) : (last === shared.legacyInboxPath || /^#\/(collie|auto(\/(?:inbox|events(?:\/(?:events|threads|logs)(?:\?[^#]*)?)?|timers|memory|kb(?:\/map)?|hooks|settings)|\/hooks\/[\w%./-]+)?|devices(\/(?:connect|machines|stats))?|prefs|changelog|wb(\/(?:[a-z0-9-]+|_\/(?:modules|overview|settings|messages|item\/[a-z0-9-]+)))?)$/.test(last)) && ((0, shared.wbOn)() || !last.startsWith("#/wb")) && (typeof shared.kbOn !== "function" || (0, shared.kbOn)() || !last.startsWith("#/auto/kb"));
+        if (ok) dest = last;
+      }
+      replaceHash(dest);
+      h = dest;
+      if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
+      else if (h === shared.legacyInboxPath) { next = "auto"; id = "inbox"; }
+      else if (h.startsWith("#/auto/")) { next = "auto"; id = h.slice(7); }
+      else if (h.startsWith("#/devices/")) { next = "devices"; id = h.slice(10); }
+      else if (h.startsWith("#/wb")) { next = "wb"; id = decodeURIComponent(h.slice(5)); }
+      else next = h.slice(2);
+    }
+    const activityRoute = next === "auto" ? (0, shared.activityLogsParseRoute)(id) : null;
+    const requestedAutoTab = next === "auto"
+      ? (id?.startsWith("memory?") ? "memory"
+        : h === shared.legacyInboxPath ? "inbox"
+        : activityRoute ? "events"
+        : id?.startsWith("kb") ? ((typeof shared.kbOn === "function" && (0, shared.kbOn)()) ? "kb" : "inbox")
+        : id && autoTabs.has(id) ? id
+        : id?.startsWith("hooks/") ? "hooks"
+        : "")
+      : "";
+    // Canonical KB deep links bypassed the legacy #/kb gate: while the engine
+    // is off, land on the inbox and normalize the URL instead of rendering an
+    // empty edge-to-edge body with the KB tab hidden.
+    if (next === "auto" && typeof id === "string" && id.startsWith("kb") &&
+      !(typeof shared.kbOn === "function" && (0, shared.kbOn)())) {
+      id = "inbox";
+      replaceHash("#/auto");
+    }
+    const requestedDevTab = next === "devices" && id && devTabs.has(id) ? id : "";
+    if (!sharing && next && next !== "file") shared.store.set("last", entry || delivery ? "#/collie" : h);
+    if (next === "pane" || (next === "ext" && h.startsWith("#/x/"))) shared.store.set("share-recent", h);
+    if (shared.decidedAt && (shared.decidedAt.view !== next || shared.decidedAt.id !== id)) (0, shared.hideDecided)();
+    const fromDrawer = next === "devices" && requestedDevTab === "stats" && !!(history.state?.fromDrawer || shared.statsFromDrawer);
+    if (next === "devices") {
+      shared.statsFromDrawer = fromDrawer;
+      if (typeof history.replaceState === "function") {
+        if (fromDrawer && !history.state?.fromDrawer) {
+          history.replaceState({ ...(history.state || {}), fromDrawer: true }, "");
+        } else if (!fromDrawer && history.state?.fromDrawer) {
+          const st = { ...(history.state || {}) };
+          delete st.fromDrawer;
+          history.replaceState(st, "");
+        }
+      }
+    } else shared.statsFromDrawer = false;
+    if (next === shared.view && id === (next === "ext" ? shared.extCur : shared.current)) {
+      if (next === "auto" && (requestedAutoTab || activityRoute)) {
+        const tabChanged = requestedAutoTab && shared.autoTab !== requestedAutoTab;
+        if (tabChanged) shared.store.set("autoTab", shared.autoTab = requestedAutoTab);
+        const subChanged = activityRoute ? (0, shared.activityLogsApplyRoute)(activityRoute) : false;
+        if (tabChanged) (0, shared.openAuto)(null, true);
+        else if (subChanged && activityRoute.sub === "logs") (0, shared.activityLogsOpen)();
+        else if (subChanged) (0, shared.drawAuto)(shared.autoData.triggers);
+      }
+      if (next === "devices" && requestedDevTab && shared.devTab !== requestedDevTab) {
+        shared.devTab = requestedDevTab;
+        if (!fromDrawer) shared.store.set("devTab", requestedDevTab);
+        (0, shared.openDevices)(null);
+      } else if (next === "devices" && !requestedDevTab && shared.devTab !== shared.store.get("devTab", "machines")) {
+        shared.devTab = shared.store.get("devTab", "machines");
+        (0, shared.openDevices)(null);
+      }
+      (0, shared.syncFile)();
+      if (next === "collie") (0, shared.syncRun)();
+      if ((0, shared.skipClosedPane)(prevIdx)) return;
+      if (next === "collie" && (history.state?.taskPanel?.layer || shared.taskPanelLayer)) (0, shared.syncTaskPanel)(history.state?.taskPanel);
+      if (next === "devices") (0, shared.syncMachineDetail)(history.state?.machine);
+      (0, shared.syncHeaderStatus)();
+      if ((0, shared.inboxOpen)()) (0, shared.syncInboxConv)();
+      shared.inboxLark.syncMenu?.(history.state?.inboxMenu);
+      (0, shared.restoreRouteOverlays)(history.state?.overlays, prevIdx);
+      return;
+    }
+    (0, shared.hideSessionCwdTips)();
+    // Snapshot the departing view right before its DOM is hidden.
+    if (prevView && performance.now() >= (shared.programmaticScrollUntil || 0)) {
+      shared.captureViewScroll?.(prevView, prevId, prevIdx);
+    }
+    if (next !== "file" && prevView === "file") shared.quoteSelection.clear();
+    if (!shared.keepFeedbackFile && (0, shared.$)("#app").classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) (0, shared.closeFilePane)();
+    if (shared.view === "file" && next !== "file") {
+      if (typeof shared.abortWideFileLoad === "function") (0, shared.abortWideFileLoad)();
+      (0, shared.$)("#rv-body > .fv-html-sandbox")?.remove();
+    }
+    if (shared.view === "ext" && (next !== "ext" || id !== shared.extCur)) { (0, shared.closeExt)(); shared.extCur = null; }
+    if (shared.view === "pane" && (next !== "pane" || id !== shared.current)) (0, shared.closeStream)();
+    if (shared.activeInboxLink && id !== shared.current) (0, shared.endInboxLink)();
+    if (shared.view === "auto" && next !== "auto") {
+      clearInterval(shared.autoTimer); shared.inboxLark.close(); (0, shared.closeBotWizard)();
+    }
+    if (shared.view === "devices" && next !== "devices") {
+      clearInterval(shared.devTimer);
+      shared.machineDetail = null;
+      shared.machineDisk.detach();
+      shared.machineMonitor?.detach?.();
+    }
+    if (shared.view === "changelog" && next !== "changelog") (0, shared.closeChangelog)();
+    if ((0, shared.workbenchInbox)() && (next !== "wb" || id !== shared.wbMessagesPage)) (0, shared.closeWorkbenchInbox)();
+    if (shared.view === "wb" && next !== "wb") shared.workbench.close();
+    if (next !== "collie") {
+      shared.taskDelivery.reset();
+      shared.readPlacement++;
+      shared.readOpenPending = false;
+      shared.pendingOpen = false;
+      // A jump in flight must not keep firing or settle against a hidden view.
+      if (typeof shared.mainChatScroll !== "undefined") shared.mainChatScroll?.cancelNavigation?.();
+      if (typeof shared.optCompose !== "undefined") shared.optCompose?.onLeaveCollie?.();
+      (0, shared.hideSearchPanel)();
+      (0, shared.closeRun)();
+    }
+    shared.view = next; shared.current = next === "ext" ? null : id;
+    if (next === "pane" || next === "ext") shared.lastSideRow = id || "";
+    if (next !== "auto") shared.memReveal = "";
+    else if (id?.startsWith("memory?")) {
+      shared.memReveal = new URLSearchParams(id.slice("memory?".length)).get("file") || "";
+    }
+    if (next === "auto" && requestedAutoTab && shared.autoTab !== requestedAutoTab) shared.store.set("autoTab", shared.autoTab = requestedAutoTab);
+    if (next === "auto" && activityRoute) (0, shared.activityLogsApplyRoute)(activityRoute);
+    if (next === "auto" && (0, shared.hooksSub)() && shared.autoTab !== "hooks") { shared.autoTab = "hooks"; shared.store.set("autoTab", shared.autoTab); }
+    if (next === "devices" && requestedDevTab) {
+      shared.devTab = requestedDevTab;
+      if (!fromDrawer) shared.store.set("devTab", requestedDevTab);
+    } else if (next === "devices" && !requestedDevTab) {
+      shared.devTab = shared.store.get("devTab", "machines");
+    }
+    if (next === "pane" && shared.current) (0, shared.rememberPaneMode)(shared.current);
+    const nextKey = shared.routeKeyFor?.(next, id, next === "pane" ? (0, shared.curMode)() : undefined);
+    const byIdx = wasExistingIdx ? shared.scrollByIdx?.get(navCur) : null;
+    const saved = (byIdx && byIdx.routeKey === nextKey ? byIdx : null)
+      || (next === "collie" || next === "auto" || next === "devices" || next === "prefs" || next === "changelog" || next === "file" ? shared.scrollByRoute?.get(nextKey) : null);
+
+    document.body.classList.toggle("reading-file", next === "file");
+    document.body.classList.toggle("show-main", !!next);
+    document.body.classList.toggle("workbench-active", next === "wb");
+    (0, shared.$)("#v-collie").hidden = next !== "collie";
+    (0, shared.$)("#v-auto").hidden = next !== "auto";
+    (0, shared.$)("#v-devices").hidden = next !== "devices";
+    (0, shared.$)("#v-prefs").hidden = next !== "prefs";
+    (0, shared.$)("#v-changelog").hidden = next !== "changelog";
+    (0, shared.$)("#v-wb").hidden = next !== "wb";
+    (0, shared.$)("#v-ext").hidden = next !== "ext";
+    (0, shared.$)("#detail").hidden = next !== "pane";
+    (0, shared.$)("#v-file").hidden = next !== "file";
+    const head = (0, shared.$)(".main > .view:not([hidden]) > .d-head, .reader-view:not([hidden]) .rv-head-inner");
+    if (next !== "wb" && head && shared.sidebarToggle.parentElement !== head) head.prepend(shared.sidebarToggle);
+    (0, shared.renderSide)();
+    if (next === "collie") {
+      (0, shared.prefetchTasks)();
+      shared.superRead.reopen();
+      shared.superJumpBack = null;
+      if (id) {
+        shared.readOpenPending = false;
+        // Open the navigation before the forced render so the frame cannot
+        // flash the live tail; jumpToEntry replaces this token with its own.
+        if (typeof shared.mainChatScroll !== "undefined") {
+          shared.mainChatScroll?.beginNavigation?.("route-entry", id);
+        }
+        (0, shared.renderSuper)({ force: true });
+      } else if (shared.superRead.read) (0, shared.openSuperRead)(saved);
+      else {
+        shared.readOpenPending = true;
+        if (saved && !saved.history) (0, shared.leaveHistory)();
+        if (saved && !saved.atBottom) (0, shared.renderSuper)({ force: true, restore: saved });
+        else (0, shared.renderSuper)({ force: true, scrollBottom: true });
+      }
+      (0, shared.syncRun)();
+      if (id) (0, shared.jumpToEntry)(id);
+      (0, shared.renderTarget)(true);
+      if (!(0, shared.narrow)() && ((0, shared.$)("#super-search")?.hidden ?? true)) (0, shared.$)("#super-input").focus({ preventScroll: true });
+    }
+    if (next === "auto") (0, shared.openAuto)(shared.memReveal ? null : saved, true);
+    if (next === "devices") (0, shared.openDevices)(saved);
+    if (next === "devices") (0, shared.syncMachineDetail)(history.state?.machine);
+    if (next === "prefs") (0, shared.renderPrefs)(saved);
+    if (next === "changelog") (0, shared.renderChangelog)(saved);
+    if (next === "wb") {
+      shared.workbench.open(id);
+      if ((0, shared.workbenchInbox)()) (0, shared.openWorkbenchInbox)(saved);
+    }
+    if (next === "file") (0, shared.openWideFile)(id, saved);
+    if (next === "ext") (0, shared.openExt)(id, saved);
+    if (next === "pane") {
+      (0, shared.$)("#gone").hidden = true;
+      (0, shared.$)("#log").textContent = "";
+      (0, shared.resetChat)();
+      (0, shared.resetScreen)();
+      (0, shared.renderHead)();
+      (0, shared.$)("#composer")._selectDraft();
+      (0, shared.openStream)(saved);
+      if (!(0, shared.narrow)()) (0, shared.$)("#input").focus({ preventScroll: true });
+    }
+    (0, shared.syncFile)();
+    if (shared.hdrStatus.openId || shared.hdrStatus.pinnedId) (0, shared.closeHeaderStatus)({ fromHistory: true });
+    if (next === "collie" || prevView === "collie") (0, shared.syncTaskPanel)(next === "collie" ? history.state?.taskPanel : null);
+    shared.inboxLark.syncMenu?.(history.state?.inboxMenu);
+    (0, shared.restoreRouteOverlays)(history.state?.overlays, prevIdx);
+    (0, shared.fitHeaderStatus)();
+    (0, shared.maybeRefreshHeaderStatus)();
+  }
+  addEventListener("popstate", route);
+  addEventListener("hashchange", route);
+
+});

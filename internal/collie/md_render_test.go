@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lihuanyu0w0/collie/web"
+	"github.com/TaoSama/collie/web"
 )
 
 func TestWebEmbeddedKaTeXOffline(t *testing.T) {
@@ -55,100 +55,11 @@ func TestWebEmbeddedKaTeXOffline(t *testing.T) {
 }
 
 func TestMarkdownEscapingAndMathRender(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS mdRender tests")
-	}
-	root := filepath.Join("..", "..")
-	jsTest := `
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-const root = process.argv[1];
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+	runAppJS(t, `
 const katex = require(path.join(root, "web/vendor/katex/katex.min.js"));
+const loadRenderer = (withKatex) => loadApp("md, plainLine", withKatex ? { katex } : {});
 
-function loadRenderer(withKatex) {
-  const noop = () => {};
-  const stubEl = () => ({
-    hidden: false,
-    className: "",
-    dataset: {},
-    style: { setProperty: noop },
-    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
-    setAttribute: noop,
-    getAttribute: () => "",
-    addEventListener: noop,
-    removeEventListener: noop,
-    querySelector: () => stubEl(),
-    querySelectorAll: () => [],
-    append: noop,
-    after: noop,
-    closest: () => null,
-    contains: () => false,
-    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
-    focus: noop,
-    scrollIntoView: noop,
-    options: [],
-    selectedOptions: [],
-    children: [],
-  });
-  const doc = {
-    documentElement: stubEl(),
-    body: stubEl(),
-    hidden: false,
-    createElement: () => stubEl(),
-    getElementById: () => stubEl(),
-    querySelector: () => stubEl(),
-    querySelectorAll: () => [],
-    addEventListener: noop,
-    hasFocus: () => false,
-  };
-  const warnings = [];
-  const ctx = {
-    console: { log: noop, info: noop, warn: (...a) => warnings.push(a.join(" ")), error: (...a) => warnings.push(a.join(" ")) },
-    document: doc,
-    window: null,
-    location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1", hostname: "127.0.0.1" },
-    history: { state: {}, replaceState: noop, back: noop },
-    navigator: { userAgent: "NodeTest" },
-    localStorage: { getItem: () => null, setItem: noop },
-    matchMedia: () => ({ matches: false, addEventListener: noop }),
-    MutationObserver: class { observe() {} },
-    EventSource: class { addEventListener() {} close() {} },
-    CSS: { escape: (s) => String(s) },
-    URL,
-    URLSearchParams,
-    performance: { now: () => 0 },
-    requestAnimationFrame: () => 0,
-    setTimeout: () => 0,
-    clearTimeout: noop,
-    setInterval: () => 0,
-    clearInterval: noop,
-    addEventListener: noop,
-    removeEventListener: noop,
-    dispatchEvent: noop,
-    Event,
-    HTMLDialogElement: { prototype: {} },
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    fetch: () => Promise.reject(new Error("no network")),
-    innerWidth: 1440,
-    innerHeight: 900,
-  };
-  ctx.window = ctx;
-  ctx.globalThis = ctx;
-  if (withKatex) ctx.katex = katex;
-
-  const marker = "  boot();\n})();";
-  assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
-  const instrumented = appSrc.replace(marker, "  globalThis.__collieMd = { mdRender, plainLine };\n})();");
-  vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
-  return { ...ctx.__collieMd, warnings };
-}
-
-const { mdRender, plainLine, warnings } = loadRenderer(true);
+const { md: mdRender, plainLine, warnings } = loadRenderer(true);
 const stripTags = (h) => h.replace(/<[^>]+>/g, "");
 
 // 1. Exact screenshot regression case
@@ -178,7 +89,7 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, "");
   assert.ok(html.includes('class="katex-display"'), "KaTeX display markup should render");
   assert.ok(html.includes("小时"), "CJK text inside \\text{} should render");
   assert.ok(!html.includes("$$\\frac"), "raw LaTeX delimiters/source must not leak as text");
-  assert.ok(html.includes("<code>colab usage</code>"), "inline code preserved");
+  assert.ok(html.includes("<code data-chip>colab usage</code>"), "inline code preserved");
   assert.ok(html.includes("<blockquote>"), "blockquote preserved");
   assert.equal(warnings.length, 0, "expected zero KaTeX console warnings for CJK \\text{}, got: " + warnings.join("; "));
 }
@@ -292,12 +203,16 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, "");
   // Inline code protects $, $$, \ escapes, and preserves clickable paths/URLs
   const inlineCode = mdRender("查看 \x60$HOME\x60、\x60\\$250\x60、\x60$$x^2$$\x60、\x60\\\x60、\x60/tmp/demo.go\x60、\x60https://example.com\x60。");
   assert.ok(!inlineCode.includes("katex"), "inline code must never trigger KaTeX");
-  assert.ok(inlineCode.includes("<code>$HOME</code>"), "$HOME in code preserved");
-  assert.ok(inlineCode.includes("<code>\\$250</code>"), "\\$250 in code preserved");
-  assert.ok(inlineCode.includes("<code>$$x^2$$</code>"), "$$x^2$$ in code preserved");
-  assert.ok(inlineCode.includes("<code>\\</code>"), "single backslash in code preserved");
+  assert.ok(inlineCode.includes("<code data-chip>$HOME</code>"), "$HOME in code preserved");
+  assert.ok(inlineCode.includes("<code data-chip>\\$250</code>"), "\\$250 in code preserved");
+  assert.ok(inlineCode.includes("<code data-chip>$$x^2$$</code>"), "$$x^2$$ in code preserved");
+  assert.ok(inlineCode.includes("<code data-chip>\\</code>"), "single backslash in code preserved");
   assert.ok(inlineCode.includes('data-path="/tmp/demo.go"') && inlineCode.includes('class="code-link"'), "clickable code path preserved");
   assert.ok(inlineCode.includes('href="https://example.com"') && inlineCode.includes('class="code-link"'), "clickable code URL preserved");
+
+  // Short inline code is kept whole in a table cell; long code may wrap
+  const longCode = mdRender("\x60P:docs/assistant/{knowledge,day-recap,meeting-minutes}\x60");
+  assert.ok(longCode.includes("<code>P:docs/assistant/"), "long inline code is not a chip: " + longCode);
 }
 
 // 5. Existing mdRender features & XSS safety
@@ -322,19 +237,177 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, "");
 // 6. Graceful fallback when KaTeX global is absent
 {
   const fb = loadRenderer(false);
-  const html = fb.mdRender("$$\\frac{1}{2}$$\n\n行内 $x^2$ 与 \\$9.99");
+  const html = fb.md("$$\\frac{1}{2}$$\n\n行内 $x^2$ 与 \\$9.99");
   assert.ok(html.includes("md-math-fallback"), "fallback class present without KaTeX");
   assert.ok(html.includes("$9.99") && !html.includes("\\$9.99"), "escaping still works without KaTeX");
 }
 
-console.log("ALL_MD_MATH_TESTS_PASSED");
+console.log("ALL_MD_MATH_TESTS_PASSED");`, "ALL_MD_MATH_TESTS_PASSED")
+}
+
+// appJSHarness runs the app scripts in a stubbed page and exposes the given
+// shared bindings for the renderer tests.
+const appJSHarness = `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = process.argv[1];
+const { readAppFiles } = require(path.join(root, "scripts/test/app-source.cjs"));
+
+function loadApp(expose, extra = {}, local = {}) {
+  const noop = () => {};
+  const stubEl = () => ({
+    hidden: false,
+    className: "",
+    dataset: {},
+    style: { setProperty: noop, removeProperty: noop },
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    setAttribute: noop,
+    getAttribute: () => "",
+    addEventListener: noop,
+    removeEventListener: noop,
+    querySelector: () => stubEl(),
+    querySelectorAll: () => [],
+    append: noop,
+    prepend: noop,
+    after: noop,
+    closest: () => null,
+    contains: () => false,
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+    focus: noop,
+    scrollIntoView: noop,
+    options: [],
+    selectedOptions: [],
+    children: [],
+  });
+  const doc = {
+    documentElement: stubEl(),
+    body: stubEl(),
+    hidden: false,
+    createElement: () => stubEl(),
+    getElementById: () => stubEl(),
+    querySelector: (selector) => selector === "#super-thread" ? { ...stubEl(), parentElement: stubEl() } : stubEl(),
+    querySelectorAll: () => [],
+    addEventListener: noop,
+    hasFocus: () => false,
+  };
+  const warnings = [];
+  const ctx = {
+    console: { log: noop, info: noop, warn: (...a) => warnings.push(a.join(" ")), error: (...a) => warnings.push(a.join(" ")) },
+    document: doc,
+    window: null,
+    location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1", hostname: "127.0.0.1" },
+    history: { state: {}, replaceState: noop, back: noop },
+    navigator: { userAgent: "NodeTest" },
+    localStorage: { getItem: () => null, setItem: noop },
+    matchMedia: () => ({ matches: false, addEventListener: noop }),
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    crypto: require("node:crypto").webcrypto,
+    CSS: { escape: (s) => String(s) },
+    URL,
+    URLSearchParams,
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => 0,
+    setTimeout: () => 0,
+    clearTimeout: noop,
+    setInterval: () => 0,
+    clearInterval: noop,
+    addEventListener: noop,
+    removeEventListener: noop,
+    dispatchEvent: noop,
+    Event,
+    HTMLDialogElement: { prototype: {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    fetch: () => Promise.reject(new Error("no network")),
+    innerWidth: 1440,
+    innerHeight: 900,
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  Object.assign(ctx, extra);
+
+  const scripts = readAppFiles();
+  // A test may need a private binding from its owning module.
+  for (const [file, names] of Object.entries(local)) {
+    const script = scripts.find((part) => part.name === file);
+    assert.ok(script && script.source.includes("  yield {\n"), "expected bindings in " + file);
+    const getters = names.map((name) => "    get " + name + "() { return " + name + "; },\n").join("");
+    script.source = script.source.replace("  yield {\n", "  yield {\n" + getters);
+  }
+  const boot = scripts.at(-1);
+  const marker = "\n  boot();\n});";
+  assert.ok(boot.source.includes(marker), "expected boot() tail in web/app.js");
+  const bindings = expose.split(",").map((part) => {
+    const name = part.trim();
+    return name + ": shared." + name;
+  }).join(", ");
+  boot.source = boot.source.replace(marker, "\n  globalThis.__collieTest = { " + bindings + " };\n});");
+  // The scripts app.js uses go first, as on the page.
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(root, "web/icons.js"), "utf8"), ctx, { filename: "web/icons.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/tasks.js"), "utf8"), ctx, { filename: "web/tasks.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/task-delivery.js"), "utf8"), ctx, { filename: "web/task-delivery.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/threads.js"), "utf8"), ctx, { filename: "web/threads.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/machines.js"), "utf8"), ctx, { filename: "web/machines.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/machine-disk.js"), "utf8"), ctx, { filename: "web/machine-disk.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/ext-conv.js"), "utf8"), ctx, { filename: "web/ext-conv.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/ext-inbox.js"), "utf8"), ctx, { filename: "web/ext-inbox.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/ext.js"), "utf8"), ctx, { filename: "web/ext.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-lark-render.js"), "utf8"), ctx, { filename: "web/inbox-lark-render.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-lark.js"), "utf8"), ctx, { filename: "web/inbox-lark.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-list.js"), "utf8"), ctx, { filename: "web/inbox-list.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-filters.js"), "utf8"), ctx, { filename: "web/inbox-filters.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-history.js"), "utf8"), ctx, { filename: "web/inbox-history.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-read-progress.js"), "utf8"), ctx, { filename: "web/inbox-read-progress.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-github-read.js"), "utf8"), ctx, { filename: "web/inbox-github-read.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/inbox-github.js"), "utf8"), ctx, { filename: "web/inbox-github.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/wheel.js"), "utf8"), ctx, { filename: "web/wheel.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/screencache.js"), "utf8"), ctx, { filename: "web/screencache.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-views.js"), "utf8"), ctx, { filename: "web/workbench-views.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-shell.js"), "utf8"), ctx, { filename: "web/workbench-shell.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-triage.js"), "utf8"), ctx, { filename: "web/workbench-triage.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-today-data.js"), "utf8"), ctx, { filename: "web/workbench-today-data.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-today-status.js"), "utf8"), ctx, { filename: "web/workbench-today-status.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-today.js"), "utf8"), ctx, { filename: "web/workbench-today.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-text.js"), "utf8"), ctx, { filename: "web/workbench-text.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-readouts.js"), "utf8"), ctx, { filename: "web/workbench-readouts.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-tools.js"), "utf8"), ctx, { filename: "web/workbench-tools.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-add.js"), "utf8"), ctx, { filename: "web/workbench-add.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-messages.js"), "utf8"), ctx, { filename: "web/workbench-messages.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench-edit.js"), "utf8"), ctx, { filename: "web/workbench-edit.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/workbench.js"), "utf8"), ctx, { filename: "web/workbench.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/markdown.js"), "utf8"), ctx, { filename: "web/markdown.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/rich-content.js"), "utf8"), ctx, { filename: "web/rich-content.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/highlight.js"), "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/chat-unread.js"), "utf8"), ctx, { filename: "web/chat-unread.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/html-selection.js"), "utf8"), ctx, { filename: "web/html-selection.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/image-zoom.js"), "utf8"), ctx, { filename: "web/image-zoom.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/file-quotes.js"), "utf8"), ctx, { filename: "web/file-quotes.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/share-storage.js"), "utf8"), ctx, { filename: "web/share-storage.js" });
+  vm.runInContext(fs.readFileSync(path.join(root, "web/share.js"), "utf8"), ctx, { filename: "web/share.js" });
+  ctx.collieShareStorage.epoch = async () => 0;
+  for (const { name, source } of scripts) vm.runInContext(source, ctx, { filename: "web/" + name });
+  return { ...ctx.__collieTest, ctx, warnings };
+}
+
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+
+// runAppJS runs a node script after appJSHarness; it passes when it prints done.
+func runAppJS(t *testing.T, script, done string) {
+	t.Helper()
+	nodeBin, err := exec.LookPath("node")
 	if err != nil {
-		t.Fatalf("node mdRender test failed: %v\n%s", err, string(out))
+		t.Skip("node not installed; skipping web/app.js tests")
 	}
-	if !strings.Contains(string(out), "ALL_MD_MATH_TESTS_PASSED") {
-		t.Fatalf("unexpected node test output:\n%s", string(out))
+	out, err := exec.Command(nodeBin, "-e", appJSHarness+script, filepath.Join("..", "..")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), done) {
+		t.Fatalf("unexpected node test output:\n%s", out)
 	}
 }

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "id": "wechat",
+  "label": "微信",
+  "name": "微信",
+  "version": "1.0.0",
+  "icon": "icon.png",
+  "description": "在微信里和 Collie 聊天：扫码绑定一个微信机器人，你私聊它的消息交给 Collie，回复发回微信。用的是腾讯官方接口（iLink），只处理你本人发的消息。",
+  "warning": "微信限制：你每发一条消息，Collie 在 23 小时内最多能回 10 条（分段、图片、进度都算），过期后的回复和定时结果要等你再发一条才送达。",
+  "engines": {"collie_protocol": 1},
+  "runtime": {"builtin": "wechat"},
+  "contributes": {
+    "connector": {"id": "wechat", "login": "qr", "capabilities": ["status", "login", "receive", "send", "interest"]},
+    "channel": {"format": "markdown", "max_text": 3800, "kinds": ["answer", "progress", "result", "push"], "no_footer": true}
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "conversation_name": {
+        "type": "string",
+        "title": "昵称",
+        "default": "微信ClawBot",
+        "description": "显示在 Duomu 的微信会话中。留空恢复默认。"
+      }
+    }
+  },
+  "permissions": {"network": ["*.weixin.qq.com"]},
+  "defaults": {"machine": "hub", "handler": "collie", "conversations": "owner"}
+}

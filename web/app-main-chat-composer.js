@@ -1,0 +1,293 @@
+collieApp.register(function* (shared) {
+  "use strict";
+  yield {
+    get sendSuper() { return sendSuper; },
+    get submitSuperSay() { return submitSuperSay; },
+    get optWrite() { return optWrite; }, set optWrite(value) { optWrite = value; },
+    get replaceThreadPreservingOptWrite() { return replaceThreadPreservingOptWrite; },
+  };
+
+  async function submitSuperSay(mine, renderOptions) {
+    const typing = typeof shared.superTyping !== "undefined" ? shared.superTyping : null;
+    mine.client_id ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    mine.pending = true;
+    mine.receipt = { state: "sending" };
+    (0, shared.renderSuper)(renderOptions);
+    try {
+      const r = await (0, shared.api)("/api/super/say", {
+        body: {
+          ...mine.body,
+          text: mine.text,
+          client_id: mine.client_id,
+          ...(typing ? { tab_id: typing.tabId } : {}),
+          ...(typing && !mine.body.pick && typing.isUploading() ? { uploading: true } : {}),
+        },
+        signal: AbortSignal.timeout(60_000),
+      });
+      mine.id = r.entry;
+      if (typeof r.text === "string") mine.text = r.text;
+      if (r.topic) mine.topic = r.topic;
+      mine.receipt = { state: "queued", received: new Date().toISOString() };
+      if (mine._flashOnAck && mine.id) {
+        mine._flashOnAck = false;
+        if (typeof shared.flashEntry !== "undefined") shared.flashEntry = { id: mine.id, until: Date.now() + 1600 };
+      }
+    } catch (err) {
+      mine.pending = false;
+      const rejected = err.status >= 400 && err.status < 500 || err.code === "queue_write_failed";
+      mine.receipt = {
+        state: rejected ? "failed" : "unknown", retry: true,
+        reason: err.code === "queue_write_failed" ? (globalThis.CollieI18n?.t("chat.errSave") ?? "Hub 没能保存这条消息") : rejected ? err.message : (globalThis.CollieI18n?.t("chat.errNoAck") ?? "没有收到 Hub 的确认"),
+        finished: new Date().toISOString(),
+      };
+    }
+    (0, shared.renderSide)();
+    (0, shared.renderSuper)(renderOptions);
+    if (mine.id && typeof shared.flashEntry !== "undefined" && shared.flashEntry?.id === mine.id && shared.flashEntry.until > Date.now()) {
+      const hit = document.querySelector?.(`#super-thread .msg[data-id="${CSS.escape(mine.id)}"]`);
+      if (hit && typeof shared.replayClass === "function") (0, shared.replayClass)(hit, "flash");
+    }
+  }
+
+  async function sendSuper(text, re, ready = text, attachmentMachine, restore = null, opts = {}) {
+    const typing = typeof shared.superTyping !== "undefined" ? shared.superTyping : null;
+    const withMentions = opts?.mentions === true;
+    const mentionReady = withMentions && text.includes("@") && typeof shared.prepareMentionRefs === "function" ? (0, shared.prepareMentionRefs)(text) : null;
+    const isPick = typeof opts === "boolean" ? opts : !!opts?.pick;
+    const answer = typeof opts === "object" && opts !== null ? !!opts.answer : false;
+    const explicitTopic = typeof opts === "object" && opts !== null ? (opts.topic || "") : "";
+    const clearCrossTopic = typeof opts === "object" && opts !== null ? !!opts.clearCrossTopic : false;
+    typing?.beforeSend(isPick);
+    // The hub fills its defaults in, except files must follow the machine that has them.
+    const t = (0, shared.targetNow)(), p = shared.target || {};
+    const { model, effort } = (0, shared.modelNow)(t);
+    const asAnswer = !!(answer && re?.entry);
+    const chatQuoteIds = !re?.topic ? (globalThis.collieTopics?.chatQuoteEntryIDs?.(text) || []) : [];
+    const needEntries = (re?.entry && !re?.topic) || chatQuoteIds.length > 0;
+    const entries = needEntries && typeof shared.chatEntries === "function" ? (0, shared.chatEntries)() : [];
+    const effTopics = entries.length ? globalThis.collieTopics?.effectiveTopics?.(entries) : null;
+    const entryTopic = (id) => {
+      if (!id) return "";
+      const hit = entries.find((x) => x.id === id);
+      return hit ? (hit.topic || effTopics?.get(hit) || "") : "";
+    };
+    const reTopic = re?.topic || (re?.entry ? entryTopic(re.entry) : "");
+    let quoteTopic = "";
+    if (!reTopic && chatQuoteIds.length) {
+      for (const qid of chatQuoteIds) {
+        const qt = entryTopic(qid);
+        if (!qt) continue;
+        if (!quoteTopic) quoteTopic = qt;
+        else if (quoteTopic !== qt) { quoteTopic = ""; break; }
+      }
+    }
+    const topic = reTopic || quoteTopic || explicitTopic || "";
+    const body = { re: re?.entry || "",
+      ...(topic ? { topic } : {}),
+      ...(asAnswer ? { answer: true } : {}),
+      ...(isPick ? { pick: true } : {}),
+      machine: attachmentMachine ?? ("machine" in p ? (t.machine || "local") : ""),
+      kind: "kind" in p ? t.kind : "",
+      model: "model" in p || "kind" in p ? model : "",
+      effort: "effort" in p || "kind" in p ? effort : "",
+      ...("alias" in p || "kind" in p ? { alias: t.alias || "" } : {}) };
+    const curFilter = typeof shared.topicFilter !== "undefined" ? shared.topicFilter : "";
+    const crossCleared = !!(clearCrossTopic && curFilter && topic !== curFilter);
+    if (crossCleared && typeof shared.clearTopicFilter === "function") shared.clearTopicFilter({ render: false });
+    const quoteWithoutEntry = !!(re?.text && !re.entry);
+    if (quoteWithoutEntry) {
+      const addQuote = (value) => (0, shared.withQuotePrefix)(value, re);
+      text = addQuote(text);
+      ready = Promise.resolve(ready).then(addQuote);
+    }
+    const mine = { id: "", role: "user", text, at: new Date().toISOString(), pending: true, re: quoteWithoutEntry ? null : re, ...(topic ? { topic } : {}), ...(asAnswer ? { answer: true } : {}), ...(crossCleared ? { _flashOnAck: true } : {}), body, receipt: { state: "sending" } };
+    if (!restore && shared.view === "collie") {
+      const sc = (0, shared.viewScroller)("collie");
+      const offBottom = !(0, shared.superAtBottom)(sc);
+      if (offBottom) (0, shared.rememberSuperJumpBack)(sc);
+      // Sending while unread rows stay above the fold: scroll down to confirm
+      // delivery but keep the waterline, with a jump back to the first unread.
+      if (offBottom && !shared.superRead.skippedUnread) {
+        const water = shared.superRead.waterline((0, shared.chatEntries)());
+        if (water.unread > 0) shared.superRead.holdSkipped(water.firstUnread, water.firstUnread);
+      }
+      shared.jumpSeq++;
+      shared.readPlacement++;
+      shared.flashEntry = { id: "", until: 0 };
+    }
+    shared.pendingSays.push(mine);
+    (0, shared.renderSide)();
+    (0, shared.renderSuper)(restore ? { force: true, restore } : { force: true, scrollBottom: true });
+    if (!restore) (0, shared.markSuperRead)();
+    try {
+      if (mentionReady) {
+        const [message, mentions] = await Promise.all([ready, mentionReady]);
+        mine.text = message;
+        if (mentions.length) mine.body.mentions = mentions;
+      } else {
+        mine.text = await ready;
+      }
+    } catch (err) {
+      shared.pendingSays.splice(shared.pendingSays.indexOf(mine), 1);
+      (0, shared.renderSide)();
+      (0, shared.renderSuper)();
+      typing?.afterAbort(isPick);
+      throw err;
+    }
+    typing?.beforeSubmit(isPick);
+    await submitSuperSay(mine, restore ? { restore } : undefined);
+    typing?.afterSend(isPick);
+    if (!restore) (0, shared.markSuperRead)();
+    return mine;
+  }
+
+  let optWrite = null;
+  function replaceThreadPreservingOptWrite(box, html, scope) {
+    window.collieRichText.replaceThread(box, html);
+    if (typeof shared.optCompose !== "undefined") shared.optCompose?.syncAfterRender?.(scope);
+  }
+
+  async function onReplyOpt(ev) {
+    const scope = ev.currentTarget?.id === "run-thread" ? "run" : "main";
+    const toggle = ev.target.closest(".settled-opts-toggle[data-settled-toggle]");
+    if (toggle) {
+      ev.preventDefault();
+      const id = toggle.dataset.settledToggle;
+      const open = typeof shared.toggleSettledTray === "function" ? (0, shared.toggleSettledTray)(id, scope) : !toggle.closest(".settled-block")?.classList.contains("is-open");
+      const block = toggle.closest(".settled-block");
+      if (block) {
+        block.classList.toggle("is-open", open);
+        const wrap = block.querySelector(".settled-tray-wrap");
+        if (wrap) wrap.setAttribute("aria-hidden", String(!open));
+      }
+      toggle.setAttribute("aria-expanded", String(open));
+      const label = toggle.querySelector("span");
+      if (label) {
+        label.textContent = open
+          ? (globalThis.CollieI18n?.t("chat.settledHideOpts") ?? "收起备选")
+          : (globalThis.CollieI18n?.t("chat.settledShowOpts") ?? "查看全部选项");
+      }
+      return;
+    }
+    const dismiss = ev.target.closest(".reply-dismiss[data-reply-dismiss]");
+    if (dismiss) { ev.preventDefault(); await (0, shared.dismissReplyReminder)(dismiss.dataset.replyDismiss, scope); return; }
+    const ack = ev.target.closest(".reply-ack[data-ack]");
+    if (ack) { ev.preventDefault(); (0, shared.dismissPending)(ack.dataset.ack); return; }
+    const writeBtn = ev.target.closest("[data-opt-write]");
+    if (writeBtn) {
+      ev.preventDefault();
+      if (optWrite?.sending) return;
+      const id = writeBtn.dataset.optWrite;
+      if (typeof shared.cancelAutoPickOnDraft === "function") void (0, shared.cancelAutoPickOnDraft)(id);
+      if (typeof shared.optCompose !== "undefined" && shared.optCompose?.link) { shared.optCompose.link(id, scope); return; }
+      optWrite = optWrite?.entry === id && optWrite?.scope === scope ? null : { entry: id, scope, sending: false };
+      (0, shared.renderSuper)({ force: true, preserve: true });
+      return;
+    }
+    const b = ev.target.closest(".reply-opt[data-opt]");
+    if (!b) return;
+    const grp = b.closest(".reply-opts[data-entry]");
+    if (!grp || grp.dataset.busy) return;
+    grp.dataset.busy = "1";
+    grp.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+    const id = grp.dataset.entry, text = b.dataset.opt, delegate = !!b.dataset.delegate;
+    if (typeof shared.optCompose !== "undefined") {
+      shared.optCompose?.resetCollapsePad?.();
+      shared.optCompose?.unlinkIfEntry?.(id, "preset");
+    } else if (optWrite?.entry === id) optWrite = null;
+    const sc = (0, shared.viewScroller)("collie");
+    const restore = scope === "main" && shared.view === "collie" && !(0, shared.superAtBottom)(sc) ? {
+      ...(0, shared.captureCollieAnchor)(sc), scrollTop: sc.scrollTop, atBottom: false,
+    } : null;
+    if (restore) shared.readPlacement++;
+    if ((0, shared.superDraft)().reply?.entry === id) (0, shared.setReply)(null);
+    const e = (0, shared.chatEntries)().find((x) => x.id === id)
+      || (scope === "run" && typeof shared.topicReaderEntries !== "undefined" ? shared.topicReaderEntries : []).find((x) => x.id === id);
+    const optTopic = e?.topic || (scope === "run" && typeof shared.topicReaderName !== "undefined" ? shared.topicReaderName : "") || "";
+    if (typeof shared.markJustSettled === "function") (0, shared.markJustSettled)(id);
+    try {
+      const sent = await sendSuper(text, { entry: e ? e.id : id, who: "Collie", text: e ? e.text : "", ...(optTopic ? { topic: optTopic } : {}) }, text, undefined, restore, { answer: delegate, pick: true });
+      if (sent?.receipt?.state === "queued" && typeof shared.optCompose !== "undefined") {
+        shared.optCompose?.onCardSettled?.(id);
+      }
+    } catch (err) {
+      (0, shared.toast)(err.message, "attn");
+    } finally {
+      if (grp.isConnected) {
+        delete grp.dataset.busy;
+        grp.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+      }
+    }
+  }
+  (0, shared.$)("#super-thread").addEventListener("click", onReplyOpt);
+  (0, shared.$)("#run-thread").addEventListener("click", onReplyOpt);
+
+  (0, shared.$)("#pending-wrap").addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-clear-all]")) { ev.preventDefault(); ev.stopPropagation(); if (typeof shared.openClearPendingSheet === "function") (0, shared.openClearPendingSheet)(); return; }
+    const dis = ev.target.closest("[data-dismiss]");
+    if (dis) { ev.preventDefault(); ev.stopPropagation(); (0, shared.dismissPending)(dis.dataset.dismiss); return; }
+    const unpin = ev.target.closest("[data-unpin]");
+    if (unpin) { ev.preventDefault(); ev.stopPropagation(); (0, shared.togglePin)(unpin.dataset.unpin, false); return; }
+    if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); shared.pendingOpen = !shared.pendingOpen; (0, shared.renderPendingBar)(); return; }
+    const go = ev.target.closest("[data-goto-pending]");
+    if (go) { ev.preventDefault(); (0, shared.jumpToEntry)(go.dataset.gotoPending); return; }
+    const reply = ev.target.closest("a[data-goto-reply]");
+    if (reply && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.altKey) {
+      ev.preventDefault();
+      shared.pendingOpen = false;
+      (0, shared.renderPendingBar)();
+      location.hash = reply.hash;
+    }
+  });
+  document.addEventListener("click", (ev) => {
+    if (shared.pendingOpen && !ev.composedPath().includes((0, shared.$)("#pending-wrap"))) { shared.pendingOpen = false; (0, shared.renderPendingBar)(); }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && shared.pendingOpen && !document.querySelector("dialog[open]")) { shared.pendingOpen = false; (0, shared.renderPendingBar)(); }
+  });
+
+  const clearSheet = (0, shared.$)("#clear-pending-sheet");
+  if (clearSheet) {
+    clearSheet.addEventListener("click", (ev) => {
+      if (ev.target === clearSheet || ev.target.closest("#clear-pending-close") || ev.target.closest("#clear-pending-cancel")) {
+        (0, shared.closeClearPendingSheet)();
+        return;
+      }
+      if (ev.target.closest("#clear-pending-confirm")) {
+        (0, shared.confirmClearPending)();
+      }
+    });
+    clearSheet.addEventListener("change", (ev) => {
+      const itemCb = ev.target.closest("input[data-clear-item]");
+      if (itemCb) { (0, shared.toggleClearSheetItem)(itemCb.dataset.clearItem, itemCb.checked); return; }
+      const grpCb = ev.target.closest("input[data-clear-group]");
+      if (grpCb) { (0, shared.toggleClearSheetGroup)(grpCb.dataset.clearGroup, grpCb.checked); }
+    });
+  }
+
+  (0, shared.$$)(".composer-editor textarea").forEach(shared.bindComposerLinkPreview);
+  if (typeof shared.bindMention === "function") (0, shared.bindMention)((0, shared.$)("#super-input"));
+  (0, shared.bindComposer)((0, shared.$)("#super-composer"), (0, shared.$)("#super-input"), async (draft, ready, owner, hasFiles, hasPastes, rawText) => {
+    if (typeof shared.optCompose !== "undefined") shared.optCompose?.resetCollapsePad?.();
+    const re = owner.reply;
+    owner.reply = null;
+    shared.drawReply(owner);
+    try {
+      const activeTopic = typeof shared.topicFilter !== "undefined" ? shared.topicFilter : "";
+      const sent = await sendSuper(draft, re, ready, hasFiles ? owner.machine || "local" : undefined, null, { topic: activeTopic, clearCrossTopic: true, mentions: true });
+      // Only prompts the hub actually accepted enter the history; a rejected
+      // send restores the draft instead.
+      if (sent?.receipt?.state === "queued") shared.promptHistory?.record(rawText);
+      if (hasPastes && sent?.receipt?.state === "failed" && re) {
+        owner.reply ||= re;
+        if ((0, shared.superDraft)() === owner) shared.drawReply(owner);
+      }
+      return sent;
+    } catch (err) {
+      owner.reply ||= re;
+      if ((0, shared.superDraft)() === owner) shared.drawReply(owner);
+      throw err;
+    }
+  }, () => (0, shared.targetNow)().machine, null, () => { if (typeof shared.optCompose !== "undefined" && shared.optCompose?.isLinked?.("main")) return null; const t = (0, shared.targetNow)(); return (0, shared.slashCtx)(t.machine, t.kind, "", false); }, undefined, shared.drawReply);
+
+});

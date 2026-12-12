@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,11 +21,18 @@ import (
 const (
 	dreamName  = "collie-dream"
 	dreamLabel = "collie · dream"
+	// dreamRetryAfter keeps a dream that failed from being tried again on
+	// every tick of the night.
+	dreamRetryAfter   = 30 * time.Minute
+	dreamStartTimeout = 8 * time.Minute // includes all three prompt backoffs
 )
+
+var dreamPromptRetryWait = routerRetryWait
 
 type dreamRun struct {
 	at        time.Time
-	started   bool // the dream session is up and has its prompt
+	machine   string // the computer it runs on, "" for the hub
+	started   bool   // the dream session is up and has its prompt
 	worked    bool
 	idleAt    time.Time
 	reason    string
@@ -98,12 +105,12 @@ func (sp *Super) somethingHappenedLocked(t time.Time) bool {
 }
 
 // checkDream runs every tick: drives a dream in progress, or starts the nightly one.
-func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queued bool) {
+func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, answered map[string]bool, queued bool) {
 	sp.mu.Lock()
 	d := sp.dream
 	sp.mu.Unlock()
 	if d != nil {
-		sp.driveDream(ctx, d, live)
+		sp.driveDream(ctx, d, live, answered)
 		return
 	}
 	now := time.Now()
@@ -113,13 +120,16 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	}
 	a, alive := live[routerName]
 	sp.mu.Lock()
-	busy := sp.handover != nil || sp.st.Settings.Paused || queued || !sp.routerAskedAt.IsZero() ||
+	busy := sp.handover != nil || sp.st.Settings.Paused || now.Sub(sp.dreamFailAt) < dreamRetryAfter || queued || sp.hasActiveRouterTurnLocked() ||
+		!answered[sp.routerOnLocked()] || !answered[sp.routerMachineLocked()] ||
 		(alive && a.Status != "idle" && a.Status != "done")
-	happened := sp.somethingHappenedLocked(sp.lastDream())
+	last := sp.lastDream()
+	happened := sp.somethingHappenedLocked(last)
 	sp.mu.Unlock()
 	if busy {
 		return
 	}
+	happened = happened || (sp.s.workbenchOn() && sp.wb.changedSince(last))
 	if !happened {
 		sp.setLastDream(now) // a quiet day: nothing to dream about
 		return
@@ -130,25 +140,30 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 // StartDream puts Collie to sleep and starts the dream session.
 func (sp *Super) StartDream(ctx context.Context, reason string) error {
 	sp.mu.Lock()
-	if sp.dream != nil || sp.handover != nil {
+	if sp.dream != nil || sp.handover != nil || sp.routerSwitch != nil || sp.routerRestarting || sp.hasActiveRouterTurnLocked() || sp.routerBusySendingLocked() ||
+		sp.closingRetiredRouters[sp.routerMachineLocked()] != nil {
 		sp.mu.Unlock()
 		return errors.New("Collie 正在整理记忆")
 	}
-	sp.dream = &dreamRun{at: time.Now(), reason: reason}
 	kind := sp.st.Settings.RouterKind
+	prev, machine := sp.routerOnLocked(), sp.routerMachineLocked()
+	sp.dream = &dreamRun{at: time.Now(), machine: machine, reason: reason}
+	aliasName := sp.st.Settings.RouterAlias
+	sp.setRouterOn(machine, aliasName)
 	args := sp.dreamArgsLocked()
 	at := sp.dream.at
 	entry := sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
 	sp.mu.Unlock()
 
+	retryWait := dreamPromptRetryWait
 	go func() {
-		bg, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		bg, cancel := context.WithTimeout(context.Background(), dreamStartTimeout)
 		defer cancel()
 		fail := func(err error) {
 			log.Printf("dream: %v", err)
 			sp.mu.Lock()
-			sp.dream = nil
-			sp.addEntryLocked("event", mainThread, "整理记忆没能开始："+err.Error(), "", "error")
+			sp.dream, sp.dreamFailAt = nil, time.Now()
+			sp.addEntryLocked("event", mainThread, "这次没能整理记忆，过一会儿再试", "", "info")
 			sp.mu.Unlock()
 		}
 		// Collie's current session ends here; its log is part of what gets reviewed.
@@ -158,53 +173,49 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				if k == "antigravity" {
 					k = "agy"
 				}
-				e := &Ended{Kind: k, Cwd: sp.routerDir(), Name: routerName, Session: a.Session, Ended: time.Now(),
+				e := &Ended{Kind: k, Machine: prev, Cwd: sp.routerCwd(prev), Name: routerName, Session: a.Session, Ended: time.Now(),
 					Title: "Collie · 做梦前的会话（" + time.Now().Format("01-02 15:04") + "）"}
-				sp.s.remember(e)
+				sp.s.rememberRouter(e)
 				sp.mu.Lock()
 				entry.Ref = "h:" + e.ID
 				sp.changed()
 				sp.mu.Unlock()
 			}
 		}
-		sp.closeWorkspaces(bg, routerLabel)
-		sp.closeWorkspaces(bg, dreamLabel)
+		sp.closeWorkspaces(bg, routerLabel, prev, machine)
+		sp.closeWorkspaces(bg, dreamLabel, prev)
+		sp.closeOldDreams(bg, machine)
 		if err := sp.writeRouterFiles(); err != nil {
 			log.Printf("router files: %v", err)
 		}
-		if err := sp.writeDreamInput(); err != nil {
+		if err := sp.writeDreamInput(bg); err != nil {
 			fail(err)
 			return
 		}
 		os.MkdirAll(filepath.Join(sp.routerDir(), "dreams"), 0o700)
-		if _, _, err := sp.s.startAgent(bg, "", kinds[kind], dreamName, sp.routerDir(), dreamLabel, args); err != nil {
+		if err := sp.syncRouter(bg); err != nil {
+			fail(err)
+			return
+		}
+		_, bin := sp.routerTarget(machine)
+		alias := sp.launchAlias(bg, machine, aliasName, kinds[kind], dreamName)
+		sp.noteAliasFallback(machine, aliasName, alias)
+		pane, ws, err := sp.s.startAgentAs(bg, machine, kinds[kind], dreamName, sp.routerCwd(machine), dreamLabel, alias, args)
+		if err != nil {
 			var he *HerdrError
 			if !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+				if ws != "" { // not left behind holding a shell, or the agent it started
+					sp.closeWorkspace(context.WithoutCancel(bg), ws)
+				}
 				fail(err)
 				return
 			}
 		}
-		prompt := strings.ReplaceAll(dreamPrompt, "{{DATE}}", journalName(at))
-		prompt = strings.ReplaceAll(prompt, "{{BIN}}", sp.bin)
-		prompt = strings.ReplaceAll(prompt, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10))
-		migrate := ""
-		if sp.legacyMemory() {
-			migrate = "\nFirst: " + migrateNote + "\n"
-		}
-		prompt = strings.ReplaceAll(prompt, "{{MIGRATE}}", migrate)
-		deadline := time.Now().Add(90 * time.Second)
-		for {
-			err := sp.s.herdr.Prompt(bg, dreamName, prompt)
-			var he *HerdrError
-			if err == nil {
-				break
-			}
-			if !errors.As(err, &he) || (he.Code != "agent_not_ready" && he.Code != "agent_not_found") || time.Now().After(deadline) {
-				sp.closeWorkspaces(context.Background(), dreamLabel)
-				fail(err)
-				return
-			}
-			time.Sleep(2 * time.Second)
+		prompt := sp.renderDreamPrompt(at, bin)
+		if err := sp.promptDream(bg, pane, prompt, retryWait); err != nil {
+			sp.closeWorkspaces(context.WithoutCancel(bg), dreamLabel, machine)
+			fail(err)
+			return
 		}
 		sp.mu.Lock()
 		if sp.dream != nil {
@@ -215,12 +226,47 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 	return nil
 }
 
-func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]liveAgent) {
+func (sp *Super) promptDream(ctx context.Context, pane, prompt string, retryWait []time.Duration) error {
+	readyDeadline := time.Now().Add(90 * time.Second)
+	for retries := 0; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := sp.s.herdr.Prompt(ctx, pane, prompt)
+		var he *HerdrError
+		if !errors.As(err, &he) {
+			return err
+		}
+		var wait time.Duration
+		switch {
+		case he.Code == promptRejectedCode && retries < len(retryWait) && classifyStop(he.Message).retryable():
+			wait = retryWait[retries]
+			retries++
+			readyDeadline = readyDeadline.Add(wait)
+		case (he.Code == "agent_not_ready" || he.Code == "agent_not_found") && time.Now().Before(readyDeadline):
+			wait = 2 * time.Second
+		default:
+			return err
+		}
+		if err := sleepCtx(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]liveAgent, answered map[string]bool) {
 	sp.mu.Lock()
 	started := d.started
 	sp.mu.Unlock()
 	if !started {
-		if time.Since(d.at) > 5*time.Minute { // the launcher goroutine is stuck
+		if time.Since(d.at) > dreamStartTimeout+2*time.Minute { // the launcher goroutine is stuck
+			sp.finishDream(ctx, d, false)
+		}
+		return
+	}
+	wait := time.Since(d.at)
+	if !answered[d.machine] {
+		if wait > 25*time.Minute {
 			sp.finishDream(ctx, d, false)
 		}
 		return
@@ -250,18 +296,24 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 	}
 	worked, idleAt := d.worked, d.idleAt
 	sp.mu.Unlock()
-	wait := time.Since(d.at)
 	switch {
 	case worked && !idleAt.IsZero() && time.Since(idleAt) > 6*time.Second:
 		sp.finishDream(ctx, d, true)
-	case !alive && worked, wait > 25*time.Minute, !worked && !idleAt.IsZero() && time.Since(idleAt) > 2*time.Minute:
-		sp.finishDream(ctx, d, worked)
+	case !alive && worked:
+		sp.finishDream(ctx, d, true)
+	case wait > 25*time.Minute, !worked && !idleAt.IsZero() && time.Since(idleAt) > 2*time.Minute:
+		sp.finishDream(ctx, d, false)
 	}
 }
 
 func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
-	sp.closeWorkspaces(ctx, dreamLabel)
+	sp.closeWorkspaces(ctx, dreamLabel, d.machine)
 	summary, skills, fixes := "", "", ""
+	if err := sp.syncRouter(ctx); err != nil {
+		log.Printf("dream: %v", err)
+		ok = false
+	}
+	log.Printf("dream memory audit (ok=%t): %s", ok, sp.memoryBudgetAudit())
 	if ok {
 		sp.setLastDream(time.Now())
 		journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
@@ -272,7 +324,8 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	sp.routerLaunchAt = time.Time{}
 	switch {
 	case !ok:
-		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
+		sp.dreamFailAt = time.Now()
+		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了，过一会儿再试", "", "info")
 	case summary != "":
 		sp.addEntryLocked("event", mainThread, "Collie 醒了。整理记忆："+summary, "", "info")
 	default:
@@ -290,6 +343,13 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 			"", "", nil, []string{"派人去修", "先不用"}, false)
 	}
 	sp.mu.Unlock()
+	// The knowledge-base runs its deterministic nightly maintenance (fading
+	// stale entries) in the same single-flight window, never as a second
+	// model-driven agent. It is inert while the experiment is off.
+	sp.runKBMaintenance()
+	if d != nil && d.reason == "nightly" {
+		sp.maybeRunNightlyDBMaintenance(sp.now())
+	}
 	sp.ensureRouter(ctx)
 }
 
@@ -354,131 +414,38 @@ func dreamSummary(path string) string {
 	return ""
 }
 
-func (sp *Super) closeWorkspaces(ctx context.Context, label string) {
+// closeWorkspaces closes the workspaces labelled label on the given
+// computers ("" is the hub): Collie and its dreams run on router_machine, so
+// the hub's own herdr alone is not where they are.
+func (sp *Super) closeWorkspaces(ctx context.Context, label string, machines ...string) {
 	if sp.s == nil || sp.s.herdr == nil {
 		return
 	}
 	wss, err := sp.s.herdr.Workspaces(ctx)
 	if err != nil {
+		log.Printf("close %s workspaces: %v", label, err)
 		return
 	}
 	for _, ws := range wss {
-		if _, m := split(ws.ID); ws.Label == label && m == "" {
-			sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": ws.ID}, nil)
+		if ws.Label == label && slices.Contains(machines, machineOf(ws.ID)) {
+			sp.closeWorkspace(ctx, ws.ID)
 		}
 	}
 }
 
-// writeDreamInput condenses what happened since the last dream into dream/input.md.
-func (sp *Super) writeDreamInput() error {
-	since := sp.lastDream()
-	var b strings.Builder
-	fmt.Fprintf(&b, "# What happened since the last dream (%s)\n\n", func() string {
-		if since.IsZero() {
-			return "never"
-		}
-		return since.Format("2006-01-02 15:04")
-	}())
-
-	b.WriteString("## Chat with the human and Collie's event log\n\n")
-	sp.mu.Lock()
-	var lines []string
-	for _, e := range sp.st.Entries {
-		if e.At.Before(since) {
-			continue
-		}
-		who := map[string]string{"user": "human", "collie": "Collie"}[e.Role]
-		if who == "" {
-			who = "event"
-		}
-		lines = append(lines, fmt.Sprintf("- %s %s: %s", e.At.Format("01-02 15:04"), who, clip(oneLine(e.Text), 600)))
+// closeOldDreams clears what earlier dreams left on machine: their
+// workspaces, and any agent still holding the dream's name there under
+// another label, which would make the new dream's agent unnamable.
+func (sp *Super) closeOldDreams(ctx context.Context, machine string) {
+	sp.closeWorkspaces(ctx, dreamLabel, machine)
+	agents, err := sp.s.herdr.Agents(ctx)
+	if err != nil {
+		log.Printf("dream: list agents: %v", err)
+		return
 	}
-	sp.mu.Unlock()
-	if len(lines) > 500 {
-		lines = lines[len(lines)-500:]
-	}
-	b.WriteString(strings.Join(lines, "\n"))
-	b.WriteString("\n\n## Collie's own sessions (its reasoning and the commands it ran)\n")
-
-	history.Lock()
-	sp.s.loadHistory()
-	var sess []*Ended
-	for _, h := range history.list {
-		if h.Name == routerName && h.Ended.After(since) {
-			sess = append(sess, h)
+	for _, a := range agents {
+		if deref(a.Name) == dreamName && machineOf(a.PaneID) == machine && a.WorkspaceID != "" {
+			sp.closeWorkspace(ctx, a.WorkspaceID)
 		}
 	}
-	history.Unlock()
-	sort.Slice(sess, func(i, j int) bool { return sess[i].Ended.Before(sess[j].Ended) })
-	const budget = 240 << 10
-	var parts []string
-	for _, h := range sess {
-		path, format := sp.s.findTranscript(h.Kind, "id", h.Session, "", "")
-		if path == "" {
-			continue
-		}
-		tr := newTranscript(path, format)
-		tr.update()
-		var p strings.Builder
-		fmt.Fprintf(&p, "\n### %s (ended %s)\n\n", h.Title, h.Ended.Format("01-02 15:04"))
-		for _, m := range tr.msgs {
-			switch m.Kind {
-			case "user":
-				fmt.Fprintf(&p, "IN: %s\n\n", clip(m.Text, 1500))
-			case "assistant":
-				fmt.Fprintf(&p, "COLLIE: %s\n\n", clip(m.Text, 1500))
-			case "tool":
-				fmt.Fprintf(&p, "TOOL %s: %s → %s\n\n", m.Name, clip(oneLine(m.Input), 300), clip(oneLine(m.Output), 300))
-			}
-		}
-		parts = append(parts, p.String())
-	}
-	// Newest sessions matter most: drop the oldest when over budget.
-	total := 0
-	keep := 0
-	for i := len(parts) - 1; i >= 0; i-- {
-		if total+len(parts[i]) > budget && keep > 0 {
-			break
-		}
-		total += len(parts[i])
-		keep++
-	}
-	if keep < len(parts) {
-		fmt.Fprintf(&b, "\n(%d older sessions left out for length.)\n", len(parts)-keep)
-	}
-	for _, p := range parts[len(parts)-keep:] {
-		if len(p) > budget {
-			p = "…(start cut)…\n" + p[len(p)-budget:]
-		}
-		b.WriteString(p)
-	}
-	if len(parts) == 0 {
-		b.WriteString("\n(no session logs found)\n")
-	}
-	dir := filepath.Join(sp.routerDir(), "dream")
-	os.MkdirAll(dir, 0o700)
-	return os.WriteFile(filepath.Join(dir, "input.md"), []byte(b.String()), 0o600)
 }
-
-func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
-
-const dreamPrompt = `[collie] Dream. You are Collie's memory keeper, running while Collie sleeps. Collie is the agent described in ROUTER.md: read it for context and for the layout of memory/; your part is its memory. Your inputs, all in this directory:
-- memory/: Collie's memory, laid out as ROUTER.md describes.
-- dream/input.md: what happened since the last dream: the chat with the human and Collie's own session logs.
-- dreams/: earlier dream journals, if any.
-Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
-{{MIGRATE}}
-Tidy memory/. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
-1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
-2. Rewrite instructions.md line by line. Each line is one rule or preference, at most about 80 Chinese characters: what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("见 notes/x.md"). Recurring automation that already has an active timer and its workflow in notes/ can be removed directly from instructions.md (exempt from rule 6): its schedule lives in the timer and its how-to in its note, not duplicated here. Merge lines that say the same thing.
-3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once. Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
-4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. Each note gets one line in notes/index.md. What the logs show about agents (which agent or model worked or failed on which computer, and at what) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
-5. Skills. Find the ones that exist (notes/skills.md says where they live; look there). A note whose how-to is now a skill shrinks to a pointer to it.
-   - A how-to in notes/ that three or more jobs have used, whose steps stopped changing and that no skill covers yet, could become one. The human decides about skills: list these on a line starting "可做成 skill：", separated by 、 (each a few words a human recognises, e.g. "Dorado 只读查表").
-   - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" as "name（what to fix, a few words）", separated by 、.
-   Both lines go right under the journal's first line; the human gets them as messages from Collie. Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
-6. Keep every explicit instruction from the human unless a later one overrides it, or unless it is a recurring routine already backed by an active timer and a notes/ file (rule 2; shortening wording is fine). memory/messages.md is the hub's to write; read it as input.
-
-Then write a new file dreams/{{DATE}}.md. Its first line: one sentence in Chinese saying what you changed; the human sees it. Then the skill lines, if any. Then, in under 30 lines: what you changed and why, and patterns you noticed but didn't act on.
-
-Your work is the files alone: when they are written, stop. Collie tells the human what you found.`

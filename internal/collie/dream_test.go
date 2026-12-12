@@ -3,6 +3,7 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,75 @@ import (
 	"time"
 )
 
+func TestDreamInputOmitsPrivateWorkbenchTurn(t *testing.T) {
+	sp, _, _ := newPendingTestEnv(t)
+	root := filepath.Join(sp.s.home, ".claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", root)
+	project := filepath.Join(root, "projects", "router")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := "router-dream-input"
+	ask := sp.wbAskDeliveryPrompt(&Trigger{ID: "t21", Source: wbAskSource, At: time.Now()}, "private question\nprivate snapshot", wbAskTestRef, true)
+	log := fmt.Sprintf(`{"type":"user","message":{"content":"ordinary question before"}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"ordinary answer before"}]}}
+{"type":"user","message":{"content":%q}}
+{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"private answer one"},{"type":"tool_use","id":"call-private","name":"Bash","input":{"command":"private command"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-private","content":"private tool output"}]}}
+{"type":"user","isCompactSummary":true,"message":{"content":"private compaction summary"}}
+{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"private answer two"}]}}
+{"type":"user","message":{"content":"ordinary question after"}}
+{"type":"assistant","message":{"id":"m4","content":[{"type":"text","text":"ordinary answer after"}]}}
+{"type":"user","isCompactSummary":true,"message":{"content":[{"type":"text","text":"private later compaction"}]}}
+`, ask)
+	if err := os.WriteFile(filepath.Join(project, session+".jsonl"), []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	history.Lock()
+	oldList, oldLoaded := history.list, history.loaded
+	history.list, history.loaded = nil, true
+	history.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list, history.loaded = oldList, oldLoaded
+		history.Unlock()
+	})
+	sp.s.rememberRouter(&Ended{Kind: "claude", Session: session, Ended: time.Now(), Title: "Router before dream"})
+	if err := sp.writeDreamInput(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(sp.routerDir(), "dream", "input.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, text := range []string{"ordinary question before", "ordinary answer before", "ordinary question after", "ordinary answer after"} {
+		if !strings.Contains(got, text) {
+			t.Errorf("normal turn missing %q:\n%s", text, got)
+		}
+	}
+	for _, text := range []string{"private question", "private snapshot", "private answer", "private command", "private tool output", "private compaction", "private later compaction", wbAskTestRef} {
+		if strings.Contains(got, text) {
+			t.Errorf("private turn leaked %q:\n%s", text, got)
+		}
+	}
+}
+
+func TestWithoutWBAskTurnsStartsAtKnownBoundary(t *testing.T) {
+	msgs := []*Message{
+		{Kind: "tool", Input: "unowned command"},
+		{Kind: "assistant", Text: "unowned answer", TurnMS: 1},
+		{Kind: "user", Text: "ordinary question about workbench-ask"},
+		{Kind: "assistant", Text: "ordinary answer"},
+	}
+	if got := withoutWBAskTurns(msgs, true); !slices.Equal(got, msgs[2:]) {
+		t.Errorf("truncated transcript = %+v, want only the known normal turn", got)
+	}
+	if got := withoutWBAskTurns(msgs, false); !slices.Equal(got, msgs) {
+		t.Errorf("full transcript = %+v, want all normal messages", got)
+	}
+}
+
 func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	sent := fakeLark(t)
 	sp, db, call := newPendingTestEnv(t)
@@ -18,7 +88,7 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	sp.st.Settings.NotifyLark = true
 	sp.st.Settings.NotifyLevel = "quiet"
 	sp.seenAt = time.Now().Add(-5 * time.Minute)
-	sp.Seen("http://hub:7788")
+	sp.seenPage("", "http://hub:7788", false, 0)
 	sp.seenAt = time.Now().Add(-5 * time.Minute)
 
 	at := time.Date(2026, 11, 24, 4, 5, 0, 0, time.Local)
@@ -28,7 +98,7 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	}
 	journal := strings.Join([]string{
 		"精简了 instructions.md 并归档 2 个已完成任务。",
-		"可做成 skill：Collie 双端同步发版、Dorado 草稿只读巡检。",
+		"可做成 skill：Collie 双端同步发版、示例草稿库只读巡检。",
 		"可改进 skill：feishu-todo（补齐群话题游标容错）。",
 		"",
 		"- 移除了已有活跃定时器覆盖的重复指令",
@@ -61,7 +131,7 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	if ev.Role != "event" || !strings.Contains(ev.Text, "精简了 instructions.md") {
 		t.Fatalf("unexpected dream wake event: %+v", ev)
 	}
-	if eSkill.Role != "collie" || !strings.Contains(eSkill.Text, "Collie 双端同步发版、Dorado 草稿只读巡检") || !slices.Equal(eSkill.Options, wantSkillOpts) {
+	if eSkill.Role != "collie" || !strings.Contains(eSkill.Text, "Collie 双端同步发版、示例草稿库只读巡检") || !slices.Equal(eSkill.Options, wantSkillOpts) {
 		t.Fatalf("unexpected skills entry: %+v", eSkill)
 	}
 	if eFix.Role != "collie" || !strings.Contains(eFix.Text, "feishu-todo（补齐群话题游标容错）") || !slices.Equal(eFix.Options, wantFixOpts) {
@@ -87,8 +157,10 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	for _, want := range []string{
 		`"template":"orange"`,
 		"Collie · 需要你",
-		"可选：「做成个人 skill」 · 「放到项目仓库」 · 「先不用」",
-		"可选：「派人去修」 · 「先不用」",
+		"Collie 需要你选：做成个人 skill / 放到项目仓库 / 先不用",
+		"Collie 需要你选：派人去修 / 先不用",
+		"#/d/" + eSkill.ID,
+		"#/d/" + eFix.ID,
 	} {
 		if !strings.Contains(larkStr, want) {
 			t.Errorf("lark card missing %q in:\n%s", want, larkStr)
@@ -97,7 +169,7 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 
 	// Persistence across SQLite flush + loadState.
 	sp.flush()
-	reloaded, err := loadState(db, sp.dir)
+	reloaded, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,15 +215,9 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	if !strings.Contains(routerStr, "~10 KB") || strings.Contains(routerStr, "6 KB") {
 		t.Fatalf("ROUTER.md budget text unexpected:\n%s", routerStr)
 	}
-	if !strings.Contains(routerStr, "create a timer + a notes/ workflow directly,") || !strings.Contains(routerStr, "proactively\n  propose an actionable suggestion") {
-		t.Fatalf("ROUTER.md missing timer-in-notes or proactive --opt guidance:\n%s", routerStr)
-	}
 	renderedDream := strings.ReplaceAll(dreamPrompt, "{{BUDGET}}", "10")
 	if !strings.Contains(renderedDream, "~10 KB") || strings.Contains(renderedDream, "6 KB") {
 		t.Fatalf("dreamPrompt budget text unexpected:\n%s", renderedDream)
-	}
-	if !strings.Contains(dreamPrompt, "exempt from rule 6") || !strings.Contains(dreamPrompt, "active timer") {
-		t.Fatalf("dreamPrompt missing active-timer deduplication rule")
 	}
 
 	// Seed controllable up-front files (~5.5 KB) + large hub-written messages.md (~6 KB)
@@ -187,9 +253,6 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	if got := sp.messagesSize(); got != wantMsgs {
 		t.Fatalf("messagesSize() = %d, want %d", got, wantMsgs)
 	}
-	if got := sp.loadedSize(); got != wantUpFront+wantMsgs {
-		t.Fatalf("loadedSize() = %d, want %d", got, wantUpFront+wantMsgs)
-	}
 
 	rec := call("GET", "/api/super/memory", nil)
 	if rec.Code != 200 {
@@ -221,4 +284,168 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	if s := sp.sessionStart(); !strings.Contains(s, "bring them to ~10 KB") {
 		t.Fatalf("expected ~10 KB sessionStart warning above 20 KB, got:\n%s", s)
 	}
+}
+
+// 11-26: Collie ran on another computer, and the clean-up only looked at the
+// hub's herdr. The last dream's session there kept the name collie-dream, so
+// every new dream's agent failed to be named, and each failure left its
+// workspace behind.
+func TestOldDreamsClosedOnCollieComputer(t *testing.T) {
+	hub, mac := newFakeHerdr(t), newFakeHerdr(t)
+	sp := newRouterTestSuper(t, hub)
+	h := sp.s.herdr
+	h.mu.Lock()
+	h.remote["mac"] = &Machine{ID: "mac", Name: "mac", Online: true, conn: &herdrConn{dial: mac.dial}}
+	h.mu.Unlock()
+	hub.add("w1", dreamLabel, "", "", "/hub") // the hub's own: not this computer's to clear
+	mac.add("w21", dreamLabel, dreamName, "claude", "/router")
+	mac.add("w22", "renamed by hand", dreamName+"-x", "claude", "/router")
+	mac.add("w23", "renamed by hand", "", "claude", "/router")
+	mac.panes["w23:p1"].name = dreamName
+	delete(mac.panes, "w21:p1") // a workspace whose agent is gone
+	mac.add("w5", "work", "worker-1", "claude", "/work")
+
+	sp.closeOldDreams(context.Background(), "mac")
+
+	if _, ok := mac.ws["w21"]; ok {
+		t.Error("the last dream's workspace on Collie's computer stayed open")
+	}
+	if _, ok := mac.ws["w23"]; ok {
+		t.Error("the agent holding the dream's name stayed")
+	}
+	for _, ws := range []string{"w22", "w5"} {
+		if _, ok := mac.ws[ws]; !ok {
+			t.Errorf("%s closed, but it is not a dream", ws)
+		}
+	}
+	if _, ok := hub.ws["w1"]; !ok {
+		t.Error("closed the hub's workspace while clearing mac")
+	}
+}
+
+// A dream whose agent came up but could not start closes its workspace.
+func TestDreamFailedStartClosesWorkspace(t *testing.T) {
+	f := newFakeHerdr(t)
+	sp := newRouterTestSuper(t, f)
+	// Holds the name but isn't listed as an agent, so nothing clears it first.
+	f.add("w9", "shell", dreamName, "", "/x")
+	if err := sp.StartDream(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	for until := time.Now().Add(10 * time.Second); sp.dreaming(); {
+		if time.Now().After(until) {
+			t.Fatal("the dream neither started nor failed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, label := range f.ws {
+		if label == dreamLabel {
+			t.Errorf("failed dream left its workspace %s", id)
+		}
+	}
+	if _, ok := f.ws["w9"]; !ok {
+		t.Error("closed a workspace that is not a dream's")
+	}
+}
+
+func TestDreamRetriesRejectedPrompt(t *testing.T) {
+	const backoff = 100 * time.Millisecond
+	oldWait := dreamPromptRetryWait
+	dreamPromptRetryWait = []time.Duration{backoff, backoff, backoff}
+	oldBin, hadBin := binCache.Swap("agy", "/usr/bin/true")
+	t.Cleanup(func() {
+		dreamPromptRetryWait = oldWait
+		if hadBin {
+			binCache.Store("agy", oldBin)
+		} else {
+			binCache.Delete("agy")
+		}
+	})
+
+	for _, tc := range []struct {
+		name, refusal string
+		attempts      int
+		succeeds      bool
+	}{
+		{"recovers", sendFailure, 2, true},
+		{"exhausted", sendFailure, 1 + len(dreamPromptRetryWait), false},
+		{"oversized", "⚠ Send Message Error\n  ⎿  Failed to start a conversation: HTTP 413 Payload Too Large", 1, false},
+		{"login required", "⚠ Send Message Error\n  ⎿  Failed to start a conversation: Not logged in, please run /login", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHerdr(t)
+			sp := newRouterTestSuper(t, f)
+			sp.st.Settings.RouterKind = "agy"
+			var sent []string
+			var sentAt []time.Time
+			f.onCreate = func(pane *fakePane) {
+				pane.screen = "❯"
+				pane.onPrompt = func(prompt string) {
+					sent = append(sent, prompt)
+					sentAt = append(sentAt, time.Now())
+					if tc.succeeds && len(sent) == tc.attempts {
+						pane.screen += " " + prompt + "\n❯"
+						pane.status = "working"
+					} else {
+						pane.screen = strings.TrimSuffix(pane.screen, "❯") + tc.refusal + "\n❯"
+					}
+				}
+			}
+
+			if err := sp.StartDream(t.Context(), "test"); err != nil {
+				t.Fatal(err)
+			}
+			for until := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				sp.mu.Lock()
+				started := sp.dream != nil && sp.dream.started
+				failed := !sp.dreamFailAt.IsZero()
+				sp.mu.Unlock()
+				if started || failed {
+					if started != tc.succeeds || failed == tc.succeeds {
+						t.Errorf("dream started=%v, failure recorded=%v, want success=%v", started, failed, tc.succeeds)
+					}
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("the dream neither started nor failed")
+				}
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.next != 1 || len(sent) != tc.attempts {
+				t.Errorf("created %d workspaces and sent %d prompts, want 1 workspace and %d prompts", f.next, len(sent), tc.attempts)
+			}
+			for i := 1; i < len(sent); i++ {
+				if sent[i] != sent[0] || sentAt[i].Sub(sentAt[i-1]) < promptPoll+backoff {
+					t.Errorf("attempt %d changed the prompt or skipped backoff", i+1)
+				}
+			}
+			closeAt := slices.Index(f.calls, "workspace.close")
+			switch {
+			case tc.succeeds && (closeAt >= 0 || len(f.ws) != 1):
+				t.Error("successful retry did not keep its workspace")
+			case !tc.succeeds && (closeAt < 0 || slices.Contains(f.calls[closeAt+1:], "agent.prompt") || len(f.ws) != 0):
+				t.Error("failed dream did not close its workspace after the last attempt")
+			}
+		})
+	}
+}
+
+func TestDreamPromptOfflineScopeAndWorkbenchSnapshots(t *testing.T) {
+	sp, h, _ := newExtTestHub(t)
+	at := time.Date(2026, 1, 2, 3, 4, 0, 0, time.Local)
+	const bin = "/opt/test tools/collie"
+	prompt := sp.renderDreamPrompt(at, bin)
+	// The hub reads the two skill lines back out of the journal.
+	mustInclude(t, prompt, "[collie] Dream.", "可做成 skill：", "可改进 skill：",
+		"'/opt/test tools/collie' list", "dreams/2026-01-02-0304.md")
+	if strings.Contains(prompt, "wb/index.md") || strings.Contains(prompt, "{{") {
+		t.Fatalf("workbench disabled or prompt placeholders unresolved: %s", prompt)
+	}
+	turnOnWorkbench(t, h)
+	prompt = sp.renderDreamPrompt(at, bin)
+	mustInclude(t, prompt, "wb/index.md", "7. Workbench.")
 }

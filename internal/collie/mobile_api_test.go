@@ -46,7 +46,7 @@ func TestMobileBootstrapAndDeltaSync(t *testing.T) {
 	_ = json.NewDecoder(pairResp.Body).Decode(&pairOut)
 	pairResp.Body.Close()
 	if !pairOut.OK || pairOut.Token == "" {
-		t.Fatalf("expected paired mobile token, got %+v", pairOut)
+		t.Fatal("missing paired test token")
 	}
 
 	// Post initial Collie decision reply e1.
@@ -61,8 +61,8 @@ func TestMobileBootstrapAndDeltaSync(t *testing.T) {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	var bootOut struct {
-		OK      bool `json:"ok"`
-		LatestN int64 `json:"latest_n"`
+		OK      bool      `json:"ok"`
+		LatestN int64     `json:"latest_n"`
 		Super   superView `json:"super"`
 	}
 	_ = json.NewDecoder(respBoot.Body).Decode(&bootOut)

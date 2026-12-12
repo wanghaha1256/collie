@@ -1,0 +1,175 @@
+/* Collie i18n — pure-frontend localizers for server-emitted quota, event and status strings.
+   Loaded last among i18n scripts so applyDOM() runs once all dictionaries are registered. */
+(() => {
+  "use strict";
+  const I = globalThis.CollieI18n;
+  if (!I) return;
+
+  const QUOTA_EXACT = {
+    "订阅用量": "Subscription usage",
+    "订阅额度": "Subscription quota",
+    "今日用量": "Today's usage",
+    "查看明细": "Details",
+    "历史不足": "Limited history",
+    "今日": "Today",
+    "其他在线电脑": "Other online computers",
+    "用量 · 未检测到订阅": "Usage · No subscriptions detected",
+    "用量 · 暂不可用": "Usage · Unavailable",
+    "未检测到登录": "No active sign-in",
+    "暂未检测到已登录的本地订阅": "No signed-in local subscriptions detected",
+    "点击卡片切换顶栏显示": "Click a card to pin in header",
+    "跟随模型": "Follow model",
+    "顶栏自动跟随当前会话模型": "Automatically follow current session model",
+    "全部": "All",
+    "顶栏同时展示全部订阅": "Show all subscriptions in header",
+    "可用": "Available",
+    "缓存": "Cached",
+    "部分缓存": "Partial cache",
+    "已重置": "Reset",
+    "待刷新": "Refresh needed",
+    "即将重置": "Resetting soon",
+    "等待刷新": "Waiting to refresh",
+    "等待本机 Agent 刷新": "Waiting for local agent refresh",
+    "缓存已过期 · 等待刷新": "Cache expired · Waiting to refresh",
+    "使用缓存": "Using cached data",
+    "节点暂离线": "Node offline",
+    "节点读取超时或隧道断开": "Node read timed out or tunnel disconnected",
+    "节点版本较旧，升级后支持订阅用量": "Older node version; update to support subscription usage",
+    "节点采集超时": "Node collection timed out",
+    "暂不可达，稍后自动重试": "Temporarily unreachable, retrying soon",
+    "构造查询请求失败": "Failed to build usage request",
+    "请求用量接口超时或网络不可达": "Usage API timed out or unreachable",
+    "用量接口请求频率受限，稍后自动重试": "Usage API rate limited, retrying soon",
+    "用量接口限流，已自动退避": "Usage API rate limited, backing off",
+    "用量接口返回格式无法解析": "Unable to parse usage API response",
+    "使用本地会话快照（在线接口不可达）": "Using local session snapshot (online API unreachable)",
+    "未能连接 Antigravity 用量接口": "Unable to reach Antigravity usage API",
+    "上游暂未返回额度窗口": "Upstream returned no quota windows",
+    "本地凭据读取失败": "Failed to read local credentials",
+    "拉取模型额度超时": "Model quota request timed out",
+    "模型额度返回格式无法解析": "Unable to parse model quota response",
+    "采集超时": "Collection timed out",
+    "已限流": "Rate limited",
+    "读取失败": "Read failed",
+    "暂不可用": "Unavailable",
+    "需升级节点": "Node update required",
+    "采集失败": "Collection failed",
+    "今日无用量": "No usage today",
+    "月": "Month",
+    "加量": "Boost",
+    "周": "Week",
+    "日": "Day",
+  };
+
+  const QUOTA_WINDOW_LABELS = {
+    "月": "Month",
+    "加量": "Boost",
+    "周": "Week",
+    "日": "Day",
+  };
+
+  function localizeQuotaSegment(raw) {
+    if (Object.prototype.hasOwnProperty.call(QUOTA_EXACT, raw)) return QUOTA_EXACT[raw];
+    let s = raw;
+    s = s.replace(/^点击取消固定\s+(.+?)，恢复跟随当前会话模型$/, "Click to unpin $1 and follow the current session model");
+    s = s.replace(/^点击在顶栏固定显示\s+(.+)$/, "Click to pin $1 in the header");
+    s = s.replace(/^已扫描\s+(\d+)\s*台在线电脑$/, "Scanned $1 online computers");
+    s = s.replace(/^(\d+)\s*台今日无用量$/, "$1 idle today");
+    s = s.replace(/^(\d+)\s*台在线电脑$/, "$1 online computers");
+    s = s.replace(/^(\d+)\s*台电脑$/, "$1 computers");
+    s = s.replace(/^(\d+)\s*个订阅$/, "$1 subscriptions");
+    s = s.replace(/^节点返回 HTTP (\d+)$/, "Node returned HTTP $1");
+    s = s.replace(/^用量接口返回 HTTP (\d+)$/, "Usage API returned HTTP $1");
+    s = s.replace(/^模型额度接口返回 HTTP (\d+)$/, "Model quota API returned HTTP $1");
+    s = s.replace(/^部分窗口使用缓存（([^）]+)）$/, (_, inner) => {
+      const parts = inner.split("、").map((p) => {
+        const m = p.match(/^(.+?)\s+([^\s]+)\s*前$/);
+        if (m) return `${localizeQuotaSegment(m[1])} ${m[2]} ago`;
+        return localizeQuotaSegment(p);
+      });
+      return `Partial cache (${parts.join(", ")})`;
+    });
+    s = s.replace(/^使用缓存：(.+)$/, (_, rest) => `Cached: ${localizeQuotaSegment(rest)}`);
+    s = s.replace(/^使用缓存（([^）\s]+)\s*前）$/, "Cached ($1 ago)");
+    s = s.replace(/^缓存\s+([^\s]+)\s*前$/, "Cached $1 ago");
+    s = s.replace(/^原重置于\s+(.+)$/, "Reset at $1");
+    s = s.replace(/^缓存已过期$/, "Cache expired");
+    s = s.replace(/：缓存已过期，等待刷新$/, ": Cache expired, waiting to refresh");
+    s = s.replace(/(\d+)\/(\d+)\s*可用/g, "$1/$2 available");
+    s = s.replace(/：\s*剩余\s+(\d+%)\s*（已用\s*(\d+%)）/g, ": $1 left ($2 used)");
+    s = s.replace(/剩余\s+(\d+%)\s*（已用\s*(\d+%)）/g, "$1 left ($2 used)");
+    s = s.replace(/^剩\s*(\d+%)$/, "$1 left");
+    s = s.replace(/^用\s*(\d+%)$/, "$1 used");
+    s = s.replace(/^剩余\s+(.+)$/, "$1 left");
+    s = s.replace(/预计\s+(.+?)\s+恢复/g, "Expected reset $1");
+    s = s.replace(/即将重置（([^）]+)）/g, "Resetting soon ($1)");
+    s = s.replace(/(\S+)\s*后（([^）]+)）/g, "in $1 ($2)");
+    s = s.replace(/(\S+)\s*后重置/g, "Resets in $1");
+    s = s.replace(/^重置\s+/, "Resets ");
+    s = s.replace(/^今日\s+/, "Today ");
+    s = s.replace(/^预计全天\s*≈\s*(\S+)$/, "Est. full day ≈ $1");
+    s = s.replace(/^平时全天\s+(\S+)$/, "Usual day $1");
+    s = s.replace(/^部分覆盖\s+(\d+\/\d+)$/, "Partial coverage $1");
+    s = s.replace(/^比平时\s*([+-]\d+%)$/, "$1 vs usual");
+    s = s.replace(/^与平时持平$/, "On pace");
+    s = s.replace(/缓存\s*(\d+(?:\.\d+)?%)/g, "Cache $1");
+    s = s.replace(/(\S+)\s*次请求/g, "$1 requests");
+    s = s.replace(/读\s*(\S+)\s*\/\s*写\s*(\S+)/g, "Read $1 / Write $2");
+    s = s.replace(/^读\s*(\S+)$/, "Read $1");
+    s = s.replace(/^写\s*(\S+)$/, "Write $1");
+    s = s.replace(/\s+已重置$/g, " reset");
+    s = s.replace(/\s+待刷新$/g, " stale");
+    s = s.replace(/(?:^|\s)(月|加量|周|日)(?=$|\s|:)/g, (m, k) => m.slice(0, m.length - k.length) + QUOTA_WINDOW_LABELS[k]);
+    s = s.replace(/^订阅用量$/, "Subscription usage");
+    return s;
+  }
+
+  function localizeQuotaText(text) {
+    if (I.getLang() !== "en" || !text) return String(text ?? "");
+    const raw = String(text);
+    if (Object.prototype.hasOwnProperty.call(QUOTA_EXACT, raw)) return QUOTA_EXACT[raw];
+    if (raw.includes("·")) {
+      return raw.split(/\s*·\s*/).map((part) => localizeQuotaSegment(part)).join(" · ");
+    }
+    return localizeQuotaSegment(raw);
+  }
+
+  function localizeEventText(text) {
+    if (I.getLang() !== "en" || !text) return String(text ?? "");
+    let s = String(text);
+    s = s.replace(/^Collie 正在重启/, "Collie is restarting");
+    s = s.replace(/^定时任务触发：/, "Timer triggered: ");
+    s = s.replace(/^定时触发：/, "Timer triggered: ");
+    return s;
+  }
+
+  function localizeServerText(text) {
+    if (I.getLang() !== "en" || !text) return String(text ?? "");
+    const raw = String(text);
+    if (Object.prototype.hasOwnProperty.call(QUOTA_EXACT, raw)) return QUOTA_EXACT[raw];
+    const map = {
+      "对话框已变化": "The dialog has changed",
+      "令牌不对": "Invalid token",
+      "配对码无效或已过期": "Pairing code is invalid or expired",
+      "配对失败": "Pairing failed",
+      "这个配对码不是给手机或浏览器用的": "This pairing code is not for a phone or browser",
+      "这个配对码不是给电脑用的": "This pairing code is not for a computer",
+      "离线": "Offline",
+      "在线": "Online",
+      "运行中": "Running",
+      "已停止": "Stopped",
+      "未安装": "Not installed",
+      "Claude 桌面版": "Claude Desktop",
+      "Codex 桌面版": "Codex Desktop",
+      "Antigravity 桌面版": "Antigravity Desktop",
+    };
+    if (Object.prototype.hasOwnProperty.call(map, raw)) return map[raw];
+    return localizeQuotaText(raw);
+  }
+
+  I.registerLocalizers({ localizeQuotaText, localizeEventText, localizeServerText });
+
+  if (typeof document !== "undefined" && document.body) {
+    I.applyDOM(document);
+  }
+})();

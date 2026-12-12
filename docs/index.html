@@ -3,12 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Collie · 在手机上养边牧，放牧一群 Agent</title>
-<meta name="description" content="在手机上养边牧，放牧一群 Agent。电脑上开着的 Claude Code、Codex、Antigravity 会话，手机上直接接着聊。活多了就交给 Collie 这个 super agent：它派给各台电脑并行去做，盯进度、处理卡点，需要你拍板时点一下就回。">
-<meta property="og:title" content="Collie · 在手机上养边牧，放牧一群 Agent">
-<meta property="og:description" content="和 Collie 说一句，它把活拆给 Claude、Codex、Antigravity 在你的电脑上并行去做；确认框变成手机上一点就回的卡片。">
-<meta property="og:image" content="https://lihuanyu0w0.github.io/collie/img/hero-light.png">
-<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>Duomu · 在手机和桌面放牧一群 Agent（内置助手 Collie）</title>
+<meta name="description" content="Duomu 让你在手机和桌面放牧多台电脑上的一群 Agent。电脑上开着的 Claude Code、Codex、Antigravity 会话，手机上直接接着聊。活多了就交给内置助手 Collie：它派给各台电脑并行去做，盯进度、处理卡点，需要你拍板时点一下就回。">
+<meta property="og:title" content="Duomu · 在手机和桌面放牧一群 Agent">
+<meta property="og:description" content="在 Duomu 里和内置助手 Collie 说一句，它把活拆给 Claude、Codex、Antigravity 在你的电脑上并行去做；确认框变成手机上一点就回的卡片。">
+<meta property="og:image" content="https://collie.taoai.site/img/hero-light.webp">
+<link rel="icon" href="icon.svg" type="image/svg+xml" media="(prefers-color-scheme: light)">
+<link rel="icon" href="icon-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
 <script>window.onerror = () => document.documentElement.classList.remove("js"); // a broken script must not hide the page</script>
 <style>
 :root {
@@ -183,12 +184,12 @@ footer a { color: var(--fg-2); }
 <body>
 <header class="top" id="top">
   <div class="wrap">
-    <a class="brand" href="./"><img src="icon.svg" alt="">Collie</a>
+    <a class="brand" href="./"><img src="icon.svg" alt="">Duomu</a>
     <nav>
       <a class="hide-s" href="#features">功能</a>
       <a class="hide-s" href="#arch">架构</a>
       <a href="#install">安装</a>
-      <a href="https://github.com/lihuanyu0w0/collie">GitHub</a>
+      <a href="https://github.com/TaoSama/duomu">GitHub</a>
     </nav>
   </div>
 </header>
@@ -206,22 +207,22 @@ footer a { color: var(--fg-2); }
 
     <div class="stage reveal">
       <div class="frame">
-        <div class="bar"><i></i><i></i><i></i><span>collie · 和 Collie 对话</span></div>
-        <video id="hero-video" autoplay muted loop playsinline preload="metadata" poster="img/hero-light.png">
+        <div class="bar"><i></i><i></i><i></i><span>Duomu · 和 Collie 对话</span></div>
+        <video id="hero-video" autoplay muted loop playsinline preload="metadata" poster="img/hero-light.webp">
           <source src="img/demo.mp4" type="video/mp4">
-          <img src="img/hero-light.png" alt="Collie 的对话界面">
+          <img src="img/hero-light.webp" alt="Duomu 的对话界面">
         </video>
       </div>
-      <div class="phone"><img src="img/phone-ask.png" alt="手机上的决策卡片" loading="lazy"></div>
+      <div class="phone"><img src="img/phone-ask.webp" alt="手机上的决策卡片" loading="lazy"></div>
     </div>
   </div>
 
   <section id="features">
     <div class="wrap">
       <div class="center reveal">
-        <p class="kicker">为什么用 Collie</p>
+        <p class="kicker">为什么用 Duomu</p>
         <h2>agent 在干活，你不用守着屏幕</h2>
-        <p class="sub">它们跑在你自己的电脑上，Collie 只负责让你随时看得到、管得到。</p>
+        <p class="sub">它们跑在你自己的电脑上，Duomu 和内置助手 Collie 只负责让你随时看得到、管得到。</p>
       </div>
       <div class="points">
         <div class="point reveal"><div class="ic"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></div>
@@ -242,14 +243,14 @@ footer a { color: var(--fg-2); }
         <div class="text">
           <p class="kicker">Super-agent</p>
           <h3>说一句话，Collie 去组织</h3>
-          <p>你只和 Collie 对话。它常驻在 hub 上，把事情拆成任务交给 worker，worker 做完、卡住都会回报，Collie 再决定下一步。</p>
+          <p>你可以直接和 Collie 对话。它把事情拆成任务交给 worker，worker 做完或卡住时会回报，Collie 再决定下一步。</p>
           <ul>
-            <li>选哪个 agent、哪台电脑、哪个模型，它根据上下文自己定</li>
+            <li>在输入框的「派活」为这条消息指定电脑、Agent、模型和思考强度</li>
             <li>GitHub 评论、飞书消息、定时器都能变成任务</li>
             <li>越用越会派活：记住你的偏好和每次干活的经验，下次派活直接带上</li>
           </ul>
         </div>
-        <div class="shot"><picture><img src="img/hero-light.png" alt="和 Collie 对话：派出两个 worker，一个已经回报" loading="lazy"></picture></div>
+        <div class="shot"><picture><img src="img/hero-light.webp" alt="Collie 对话、按项目分组的侧栏与派活设置" loading="lazy"></picture></div>
       </div>
 
       <div class="feature flip reveal">
@@ -263,8 +264,8 @@ footer a { color: var(--fg-2); }
           </ul>
         </div>
         <div class="duo">
-          <div class="phone"><img src="img/phone-list.png" alt="手机上的 agent 列表" loading="lazy"></div>
-          <div class="phone"><img src="img/phone-ask.png" alt="手机上的决策卡片" loading="lazy"></div>
+          <div class="phone"><img src="img/phone-list.webp" alt="手机会话列表中的「需要你」分组" loading="lazy"></div>
+          <div class="phone"><img src="img/phone-ask.webp" alt="手机上的决策卡片" loading="lazy"></div>
         </div>
       </div>
 
@@ -272,13 +273,13 @@ footer a { color: var(--fg-2); }
         <div class="text">
           <p class="kicker">直接管 agent</p>
           <h3>每个 agent 都能接手</h3>
-          <p>在任意一台电脑上新建 agent：选类型、目录、模型，顺手给它第一个任务。对话视图里看它的思路和每一步工具调用，标题栏写着它用的模型。</p>
+          <p>在任意一台电脑上新建 agent：选类型、目录、模型，顺手给它第一个任务。对话视图可查看工具步骤和上下文用量，输入框旁显示模型和思考强度。</p>
           <ul>
             <li>iTerm、VS Code、tmux 里直接跑的会话也能看到，一键在 herdr 里接管</li>
             <li>屏幕视图用 xterm.js 原样呈现，日志视图在窄屏上自动换行</li>
           </ul>
         </div>
-        <div class="shot"><img src="img/agent.png" alt="Claude 的对话视图：读文件、计划、编辑" loading="lazy"></div>
+        <div class="shot"><img src="img/agent.webp" alt="Codex 对话中的工具步骤、模型和上下文用量" loading="lazy"></div>
       </div>
 
       <div class="feature flip reveal">
@@ -291,7 +292,7 @@ footer a { color: var(--fg-2); }
             <li>所有状态都在 SQLite，Collie 随时可以重启，事件不会丢</li>
           </ul>
         </div>
-        <div class="shot"><img src="img/memory.png" alt="自动化 · 记忆" loading="lazy"></div>
+        <div class="shot"><img src="img/memory.webp" alt="自动化 · 记忆" loading="lazy"></div>
       </div>
     </div>
   </section>
@@ -303,7 +304,7 @@ footer a { color: var(--fg-2); }
         <h2>hub 常开，电脑连上来</h2>
         <p class="sub">一个 hub 放在常开的开发机上；其他电脑运行 <code>collie node</code> 主动连上 hub；手机、平板、浏览器只连 hub。agent 本身跑在 <a href="https://herdr.dev">herdr</a> 里，关掉网页也不停。</p>
       </div>
-      <div class="arch reveal"><img src="img/architecture-light.svg" alt="Collie 架构：浏览器和事件进 hub，hub 里有 Web 控制台、super-agent 和 herdr，其他电脑通过出站隧道连上来" loading="lazy"></div>
+      <div class="arch reveal"><img src="img/architecture-light.svg" alt="Duomu 架构：浏览器和事件进 hub，hub 里有 Web 控制台、super-agent Collie 和 herdr，其他电脑通过出站隧道连上来" loading="lazy"></div>
       <div class="facts reveal">
         <div><b>单个二进制</b><span>Go 编写，前端和 xterm.js 内嵌，内网不需要 CDN</span></div>
         <div><b>出站隧道</b><span>yamux 长连接，断线自动重连</span></div>
@@ -326,29 +327,29 @@ footer a { color: var(--fg-2); }
           <button role="tab" aria-selected="false" data-tab="src">从源码</button>
         </div>
         <div class="panel" data-panel="hub">
-          <p>在一台常开的开发机上运行。之后用手机扫终端里的二维码就能登录。</p>
-          <div class="cmd"><pre>curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub</pre><button class="copy">复制</button></div>
+          <p>在一台常开的开发机上运行。安装后用 <code>collie pair</code> 生成手机配对二维码。</p>
+          <div class="cmd"><pre>curl -fsSL https://collie.taoai.site/install.sh | sh -s -- hub</pre><button class="copy">复制</button></div>
         </div>
         <div class="panel" data-panel="node" hidden>
-          <p>在其他电脑上运行。hub 地址和配对码在 hub 的「设备 → 连接一台电脑」里拿；电脑主动连 hub，不用开端口。</p>
-          <div class="cmd"><pre>curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub http://&lt;hub&gt;:7788 --code &lt;配对码&gt;</pre><button class="copy">复制</button></div>
+          <p>在其他电脑上运行。hub 地址和配对码在 hub 的「设备 → 连接」里拿；电脑主动连 hub，不用开端口。</p>
+          <div class="cmd"><pre>curl -fsSL https://collie.taoai.site/install.sh | sh -s -- node --hub http://&lt;hub&gt;:7788 --code &lt;配对码&gt;</pre><button class="copy">复制</button></div>
         </div>
         <div class="panel" data-panel="bin" hidden>
           <p>只把 <code>collie</code> 装到 <code>~/.local/bin</code>，不装服务。</p>
-          <div class="cmd"><pre>curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh</pre><button class="copy">复制</button></div>
+          <div class="cmd"><pre>curl -fsSL https://collie.taoai.site/install.sh | sh</pre><button class="copy">复制</button></div>
         </div>
         <div class="panel" data-panel="src" hidden>
           <p>需要 Go 1.25+。在仓库里运行同一个脚本，会用本地源码编译；后面可以接 <code>hub</code> 或 <code>node --hub … --code …</code>。</p>
-          <div class="cmd"><pre class="multi">git clone https://github.com/lihuanyu0w0/collie.git
-cd collie
+          <div class="cmd"><pre class="multi">git clone https://github.com/TaoSama/duomu.git
+cd duomu
 sh docs/install.sh hub</pre><button class="copy">复制</button></div>
         </div>
       </div>
-      <p class="note reveal"><a href="install.sh">查看安装脚本</a> · <a href="https://github.com/lihuanyu0w0/collie#readme">完整文档</a></p>
+      <p class="note reveal"><a href="install.sh">查看安装脚本</a> · <a href="https://github.com/TaoSama/duomu#readme">完整文档</a></p>
       <ol class="steps">
         <li class="reveal"><b>开发机上起 hub</b><span>跑上面的「做 hub」。装好 herdr 的 agent 集成：<code>herdr integration install claude</code>。</span></li>
         <li class="reveal"><b>手机扫码</b><span>扫终端里的二维码，每台设备一个令牌，添加到主屏幕后就像一个 app。</span></li>
-        <li class="reveal"><b>其他电脑加入</b><span>在「设备 → 连接一台电脑」里拿命令，在那台电脑上跑一下就连上了。</span></li>
+        <li class="reveal"><b>其他电脑加入</b><span>在「设备 → 连接」里拿命令，在那台电脑上跑一下就连上了。</span></li>
       </ol>
     </div>
   </section>
@@ -357,18 +358,20 @@ sh docs/install.sh hub</pre><button class="copy">复制</button></div>
     <div class="final reveal">
       <h2>先看看它长什么样</h2>
       <p class="sub" style="margin: 0 auto 24px">在线体验是真实的界面，数据是虚构的：可以给 Collie 发消息、点决策卡片、新建 agent。</p>
-      <div class="cta" style="margin-top:0"><a class="btn primary" href="demo/"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l10.5-6.5z"/></svg>打开在线体验</a><a class="btn" href="https://github.com/lihuanyu0w0/collie">GitHub 上看源码</a></div>
+      <div class="cta" style="margin-top:0"><a class="btn primary" href="demo/"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l10.5-6.5z"/></svg>打开在线体验</a><a class="btn" href="https://github.com/TaoSama/duomu">GitHub 上看源码</a></div>
     </div>
   </div>
 </main>
 
 <footer>
   <div class="wrap">
-    <span>Collie · 一只边牧：herdr 管终端，Collie 把 agent 赶到一处干活</span>
-    <a href="https://github.com/lihuanyu0w0/collie">源码</a>
-    <a href="https://github.com/lihuanyu0w0/collie/releases">下载</a>
-    <a href="https://github.com/lihuanyu0w0/collie#readme">文档</a>
+    <span>Duomu · 内置助手 Collie · 基于 <a href="https://github.com/lihuanyu0w0/collie">lihuanyu0w0/collie</a>（MIT）</span>
+    <a href="https://github.com/TaoSama/duomu">源码</a>
+    <a href="https://github.com/TaoSama/duomu/releases">下载</a>
+    <a href="https://github.com/TaoSama/duomu#readme">文档</a>
     <a href="demo/">在线体验</a>
+    <a href="privacy/">隐私政策</a>
+    <a href="support/">技术支持</a>
   </div>
 </footer>
 <script>

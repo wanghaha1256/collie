@@ -1,7 +1,8 @@
 package collie
 
 import (
-	"fmt"
+	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,20 +13,6 @@ import (
 // It lives in one JSON file so the router/worker sessions (compute) can be
 // restarted at any time without losing what the system knows (state).
 
-type Trigger struct {
-	ID      string    `json:"id"`
-	Source  string    `json:"source"` // chat | timer | worker | webhook:<name> | system
-	Thread  string    `json:"thread"`
-	From    string    `json:"from,omitempty"`
-	Text    string    `json:"text"`
-	At      time.Time `json:"at"`
-	Action  string    `json:"action"` // respond | candidate | ignore (fast-path decision)
-	Status  string    `json:"status"` // queued | delivered | ignored
-	Targets []string  `json:"targets,omitempty"`
-	Key     string    `json:"key,omitempty"` // idempotency key
-	Ref     string    `json:"ref,omitempty"` // related object id (worker, timer…)
-}
-
 type Thread struct {
 	ID          string    `json:"id"`
 	Title       string    `json:"title,omitempty"`
@@ -34,64 +21,156 @@ type Thread struct {
 	Triggers    []string  `json:"triggers"`
 }
 
+type workerBusyPhase uint8
+
+const (
+	busyPhaseNone        workerBusyPhase = iota // default / idle / legacy active before restart
+	busyPhaseQuietResume                        // quiet auto-answer in flight; preserve round BusySince across brief idle redraw
+	busyPhaseHumanPaused                        // explicitly waiting on human; next active state must start a fresh round
+)
+
 type Worker struct {
-	Name        string    `json:"name"`
-	Kind        string    `json:"kind"`
-	Machine     string    `json:"machine,omitempty"` // "" = the hub's own machine
-	Cwd         string    `json:"cwd"`
-	Task        string    `json:"task"`
-	Thread      string    `json:"thread"`
-	PaneID      string    `json:"pane_id,omitempty"`
-	WorkspaceID string    `json:"workspace_id,omitempty"`
-	CreatedBy   string    `json:"created_by"`
-	CreatedAt   time.Time `json:"created_at"`
-	Model       string    `json:"model,omitempty"`  // asked for when spawned (empty: the default)
-	Effort      string    `json:"effort,omitempty"` // likewise
+	Name        string       `json:"name"`
+	Kind        string       `json:"kind"`
+	Machine     string       `json:"machine,omitempty"` // "" = the hub's own machine
+	Cwd         string       `json:"cwd"`
+	Project     *taskProject `json:"project,omitempty"`
+	Task        string       `json:"task"`
+	Thread      string       `json:"thread"`
+	PaneID      string       `json:"pane_id,omitempty"`
+	WorkspaceID string       `json:"workspace_id,omitempty"`
+	CreatedBy   string       `json:"created_by"`
+	CreatedAt   time.Time    `json:"created_at"`
+	Model       string       `json:"model,omitempty"`  // asked for when spawned (empty: the default)
+	Effort      string       `json:"effort,omitempty"` // likewise
+	// Alias is the shell alias it was launched through ("" none; nil for
+	// workers from before). A resume goes through it again: an alias may
+	// point the agent at another config directory, where its conversation is.
+	Alias *string `json:"alias,omitempty"`
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
 	Run        *[2]string `json:"run,omitempty"`
 	Status     string     `json:"status"` // starting | working | idle | done | blocked | unknown | gone | failed
+	BusySince  time.Time  `json:"busy_since,omitzero"`
 	Note       string     `json:"note,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`
 	Ended      bool       `json:"ended,omitempty"`
+	EndedAt    time.Time  `json:"ended_at,omitzero"`
+	launching  bool       // the launch has yet to publish or clean up its pane
+	stopping   bool       // pause scheduling until a stop request returns
+	Stopped    bool       `json:"stopped,omitempty"`    // explicitly stopped by the user or Router
+	Hibernated bool       `json:"hibernated,omitempty"` // ended losslessly by idle worker GC; resumable via --resume
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
-	Session string `json:"session,omitempty"`
+	Session          string `json:"session,omitempty"`
+	StopSession      string `json:"stop_session,omitempty"`      // conversation this worker may interrupt or close
+	FirstSession     string `json:"first_session,omitempty"`     // first session observed for a fresh launch
+	SessionConfirmed bool   `json:"session_confirmed,omitempty"` // Codex session was observed at runtime
+	CompletionSeq    uint64 `json:"completion_seq,omitempty"`
+	// LarkRequestTrigger anchors reports from a worker dispatched for a Feishu request.
+	LarkRequestTrigger string `json:"lark_request_trigger,omitempty"`
+	// Topic is the topic it was spawned under (topics.go).
+	Topic string `json:"topic,omitempty"`
+	// SummaryTitle is a prompt-free, length-capped title derived from the real
+	// user request at dispatch time. For a Feishu worker the Task body is a role
+	// brief rather than the request, so the sidebar summary uses this instead.
+	SummaryTitle string `json:"summary_title,omitempty"`
+	// Conv is the extension conversation it answers ("" for other workers):
+	// each turn's last message goes back there instead of to the Router.
+	Conv             string    `json:"conv,omitempty"`
+	BotAgentLaunch   string    `json:"bot_agent_launch,omitempty"`
+	BotAgentRetiring bool      `json:"bot_agent_retiring,omitempty"`
+	ConvTrigger      string    `json:"conv_trigger,omitempty"`
+	ConvStartedAt    time.Time `json:"conv_started_at,omitzero"`
+	ConvProgressAt   time.Time `json:"conv_progress_at,omitzero"`
+	Restricted       bool      `json:"restricted,omitempty"`
+	AskPermissions   bool      `json:"ask_permissions,omitempty"`
+	RestrictedLaunch bool      `json:"restricted_launch,omitempty"` // started with explicit CLI restrictions
+	// DraftTrigger identifies a dedicated draft turn independently of the in-memory draft's lifetime.
+	DraftTrigger string `json:"draft_trigger,omitempty"`
+	// CwdFallback records why the worker started in home, including after a restart.
+	CwdFallback        string `json:"cwd_fallback,omitempty"`
+	dialogReadFailures int
+	dialogGoneChecks   int
+	quietAsk           bool // computed on the browser snapshot
+	askMuted           bool // computed on the browser snapshot
+	compacting         bool // live compaction observed on the pane without changing persisted Status
+	busyPhase          workerBusyPhase
+	// ResumeAt is when Collie tells it to carry on after its agent stopped
+	// on an error that passes (worker_resume.go); Resumed counts those in a row.
+	ResumeAt      time.Time `json:"resume_at,omitempty"`
+	Resumed       int       `json:"resumed,omitempty"`
+	LastError     string    `json:"last_error,omitempty"`
+	ErrorRetries  int       `json:"error_retries,omitempty"`
+	RuntimeError  bool      `json:"runtime_error,omitempty"` // agent stopped and needs intervention
+	RetryBrief    string    `json:"retry_brief,omitempty"`   // rejected initial trigger waiting to be submitted again
+	ResumeProbe   string    `json:"resume_probe,omitempty"`  // read-back marker saved before sending
+	TurnAt        time.Time `json:"turn_at,omitempty"`       // latest known start of the current turn
+	resumeSending bool
+	workingSeenAt time.Time // last tick that saw this worker actively working
+
+	Background *workerBackgroundWait `json:"background_wait,omitempty"`
+
+	// Managed git worktree metadata (worktree.go, worktree_hub.go).
+	WorktreeRepo         string    `json:"worktree_repo,omitempty"`
+	WorktreePath         string    `json:"worktree_path,omitempty"`
+	WorktreeBranch       string    `json:"worktree_branch,omitempty"`
+	WorktreeManaged      bool      `json:"worktree_managed,omitempty"`
+	WorktreeReclaimAfter time.Time `json:"worktree_reclaim_after,omitzero"`
+	WorktreeReclaimedAt  time.Time `json:"worktree_reclaimed_at,omitzero"`
+	WorktreeReclaimNote  string    `json:"worktree_reclaim_note,omitempty"`
 }
 
-// Entry is one line of the human-facing super-agent conversation.
-type Entry struct {
-	ID     string    `json:"id"`
-	Role   string    `json:"role"` // user | collie | event
-	Thread string    `json:"thread"`
-	Text   string    `json:"text"`
-	At     time.Time `json:"at"`
-	Ref    string    `json:"ref,omitempty"`
-	Tone   string    `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error
-	// What a reply is about, when Collie said (collie reply --re): copied at
-	// the time, so it still reads right after the original is trimmed away.
-	Re *Quote `json:"re,omitempty"`
-	// Quick-reply choices Collie offered with its question; tapped to answer.
-	Options []string `json:"options,omitempty"`
-	// Marked by Collie (--check) when a reply without options still awaits the human's review or action.
-	Check bool `json:"check,omitempty"`
+// markEnded preserves the first end time if cleanup revisits an ended worker.
+func (w *Worker) markEnded(at time.Time) {
+	if !w.Ended {
+		w.Ended, w.EndedAt = true, at
+	}
+	w.BusySince = time.Time{}
+	w.compacting = false
+	w.busyPhase = busyPhaseNone
 }
 
-// SearchHit is one matched user/collie message in a conversation search.
+func (w *Worker) retentionStart() time.Time {
+	if w.EndedAt.IsZero() {
+		return w.CreatedAt // workers saved before ended_at was recorded
+	}
+	return w.EndedAt
+}
+
+// workerBackgroundWait keeps a pending turn and its stall warning across hub restarts.
+type workerBackgroundWait struct {
+	Hash    string    `json:"hash,omitempty"`
+	Since   time.Time `json:"since"`
+	StopAt  time.Time `json:"stop_at,omitempty"` // turn-stop time when live working was seen recently
+	Stalled bool      `json:"stalled,omitempty"`
+	clearAt time.Time // require a fresh confirmation after a restart
+}
+
+// SearchHit is one matched item across chat, worker, topic, memory, or file search.
 type SearchHit struct {
-	ID      string    `json:"id"`
-	Role    string    `json:"role"`
-	At      time.Time `json:"at"`
-	Snippet string    `json:"snippet"`
+	ID      string          `json:"id"`
+	Role    string          `json:"role"`
+	At      time.Time       `json:"at"`
+	Snippet string          `json:"snippet"`
+	Topic   string          `json:"topic,omitempty"`
+	Kind    string          `json:"kind,omitempty"`
+	Title   string          `json:"title,omitempty"`
+	Thread  string          `json:"thread,omitempty"`
+	Route   json.RawMessage `json:"route,omitempty"`
+	Score   float64         `json:"score,omitempty"`
 }
 
 // SearchResult is the response payload of GET /api/super/search.
 type SearchResult struct {
-	Query   string      `json:"query"`
-	Results []SearchHit `json:"results"`
-	Total   int         `json:"total"`
-	HasMore bool        `json:"has_more"`
+	Query      string            `json:"query"`
+	Results    []SearchHit       `json:"results"`
+	Total      int               `json:"total"`
+	HasMore    bool              `json:"has_more"`
+	Scope      string            `json:"scope,omitempty"`
+	NextCursor string            `json:"next_cursor,omitempty"`
+	Workers    []WorkerSearchHit `json:"workers,omitempty"`
 }
 
 // A Quote is what a reply answers: a message of yours, a worker's work, a timer.
@@ -103,15 +182,24 @@ type Quote struct {
 }
 
 type Timer struct {
-	ID      string     `json:"id"`
-	Spec    string     `json:"spec"` // "in 30m" | "every 2h" | "daily 09:00" | "weekdays 09:00" | "weekly mon,thu 09:00" | "at 2026-11-18 09:00"
-	Thread  string     `json:"thread"`
-	Target  string     `json:"target,omitempty"` // worker name; empty = router
-	Text    string     `json:"text"`
-	NextRun time.Time  `json:"next_run"`
-	LastRun *time.Time `json:"last_run,omitempty"`
-	Enabled bool       `json:"enabled"`
-	Owner   string     `json:"owner,omitempty"`
+	ID            string       `json:"id"`
+	Spec          string       `json:"spec"` // "in 30m" | "every 2h" | "daily 09:00[,18:00]" | "weekdays 09:00[,18:00]" | "weekly mon,thu 09:00[,18:00]" | "at 2026-11-18 09:00"
+	Thread        string       `json:"thread"`
+	Target        string       `json:"target,omitempty"` // worker name; empty = router
+	Topic         string       `json:"topic,omitempty"`
+	Text          string       `json:"text"`
+	NextRun       time.Time    `json:"next_run"`
+	LastRun       *time.Time   `json:"last_run,omitempty"`
+	Enabled       bool         `json:"enabled"`
+	Owner         string       `json:"owner,omitempty"`
+	Timezone      string       `json:"timezone,omitempty"`
+	CreatedAt     time.Time    `json:"created_at,omitzero"`
+	DecisionID    string       `json:"decision_id,omitempty"` // internal auto-pick timer; hidden from ordinary timer APIs
+	WakeOn        *WatchFilter `json:"wake_on,omitempty"`
+	LinkedWatchID string       `json:"linked_watch_id,omitempty"`
+	WakeGen       int          `json:"wake_gen,omitempty"`
+
+	wakeOnRe *regexp.Regexp
 }
 
 // Policy is the deterministic fast-path filter for one trigger source.
@@ -121,64 +209,154 @@ type Policy struct {
 	Allow  []string `json:"allow,omitempty"`
 }
 
-type Settings struct {
-	RouterKind string   `json:"router_kind"`
-	RouterArgs []string `json:"router_args,omitempty"`
-	// Model and thinking effort, "" for the agent's own default.
-	RouterModel   string `json:"router_model,omitempty"`
-	RouterEffort  string `json:"router_effort,omitempty"`
+// WorkerAgentSettings holds the launch options shared by worker settings and bot profiles.
+type WorkerAgentSettings struct {
 	WorkerModel   string `json:"worker_model,omitempty"`
 	WorkerEffort  string `json:"worker_effort,omitempty"`
 	WorkerKind    string `json:"worker_kind"`
 	WorkerCwd     string `json:"worker_cwd"`
 	WorkerMachine string `json:"worker_machine"`
+	WorkerAlias   string `json:"worker_alias,omitempty"`
+}
+
+func (s *WorkerAgentSettings) aliasOwnsModel() {
+	if s.WorkerAlias != "" {
+		s.WorkerModel = ""
+	}
+}
+
+type Settings struct {
+	WorkerAgentSettings
+	RouterKind string   `json:"router_kind"`
+	RouterArgs []string `json:"router_args,omitempty"`
+	// RouterMachine: the computer Collie itself runs on, "" for the hub.
+	RouterMachine string `json:"router_machine,omitempty"`
+	// Model and thinking effort, "" for the agent's own default.
+	RouterModel  string `json:"router_model,omitempty"`
+	RouterEffort string `json:"router_effort,omitempty"`
+	// A launcher alias in the shell of the computer it runs on, "" for the
+	// agent's own command: it brings the alias's endpoint, keys and model.
+	RouterAlias   string `json:"router_alias,omitempty"`
 	NotifyWebhook string `json:"notify_webhook,omitempty"`
 	// Also send them from the hub's lark-cli (its bot, to whoever is logged in).
 	NotifyLark   bool   `json:"notify_lark,omitempty"`
 	NotifyLevel  string `json:"notify_level"` // quiet | normal
 	StallMinutes int    `json:"stall_minutes"`
 	// How long a chat reply should usually be, in characters (an English word counts as one).
-	ReplyChars int `json:"reply_chars"`
+	ReplyChars int  `json:"reply_chars"`
+	QuietChat  bool `json:"quiet_chat,omitempty"`
+	// PromiseCheck checks main-chat replies for unrecorded follow-up promises; nil is on.
+	PromiseCheck *bool `json:"promise_check,omitempty"`
+	// NotifyStash holds ordinary background progress until the next human message (default off).
+	NotifyStash bool `json:"notify_stash,omitempty"`
 	// The old limit in words (a Chinese character counted as half a word); read once to migrate.
 	ReplyWords int  `json:"reply_words,omitempty"`
 	Paused     bool `json:"paused,omitempty"`
 	// Collie starts itself in a fresh session (memory.md carries over) once its
 	// context is this full: 0 means the default (60), -1 never.
 	RotatePct int `json:"rotate_pct,omitempty"`
+	// WorkerCompactPct triggers `/compact` before delivering to a worker whose
+	// context usage reaches this percent: 0 means the default (80), -1 never.
+	WorkerCompactPct int `json:"worker_compact_pct,omitempty"`
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
 	// Collie and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.
 	AskPermissions bool `json:"ask_permissions,omitempty"`
+	// Automatically approve command and permission prompts and skip CLI update
+	// prompts; hot-reloaded without restart. Explicit false must persist.
+	AutoApproveCommand bool `json:"auto_approve_command"`
+	// What the UI calls the sessions Collie started: "" or "topic" the title
+	// the agent gave its session (default), "name" their worker name.
+	WorkerTitle      string `json:"worker_title,omitempty"`
+	AutoArchive      bool   `json:"auto_archive"`
+	AutoArchiveHours int    `json:"auto_archive_hours"`
+	AutoPickSeconds  int    `json:"auto_pick_seconds"`
+	// Extensions (extensions/README.md §4): the word that hands a message in
+	// an open conversation to its agent ("" for /ai), and the line under
+	// every answer sent back ("" for the default template).
+	ExtTrigger string `json:"ext_trigger,omitempty"`
+	// ExtOtherTriggerEnabled limits other people's requests to directed
+	// mentions and their own trigger word ("" for /aiq).
+	ExtOtherTriggerEnabled bool   `json:"ext_other_trigger_enabled,omitempty"`
+	ExtOtherTrigger        string `json:"ext_other_trigger,omitempty"`
+	// ExtWorkingReaction is the Feishu reaction added when Collie starts on a
+	// request; "" uses defaultWorkingReaction.
+	ExtWorkingReaction string `json:"ext_working_reaction,omitempty"`
+	ExtFooter          string `json:"ext_footer,omitempty"`
+	// MaxWorkersPerNode overrides the default per-node concurrency cap (0 = 2 × node CPU cores).
+	MaxWorkersPerNode int `json:"max_workers_per_node,omitempty"`
+	// MachineMaxWorkers overrides the concurrency cap for specific machine IDs ("hub" or node ID).
+	MachineMaxWorkers map[string]int `json:"machine_max_workers,omitempty"`
+	// WorkerIdleGCMinutes sets idle hibernation timeout in minutes (0 = default 120, -1 = disabled).
+	WorkerIdleGCMinutes int `json:"worker_idle_gc_minutes,omitempty"`
+	// CommandFamilies holds the lark-cli command families the human has
+	// granted in advance, as sorted unique keys ("lark-cli:<family>"). Managed
+	// only through the command-family API/CLI; generic settings POSTs preserve
+	// the stored list instead of replacing it.
+	CommandFamilies []string `json:"command_families,omitempty"`
+}
+
+const (
+	workerTitleTopic = "topic"
+	workerTitleName  = "name"
+)
+
+func normalizeWorkerTitle(v string) string {
+	if v == workerTitleName {
+		return workerTitleName
+	}
+	return workerTitleTopic
+}
+
+// MutedAsk records a blocked pane whose approval reminder the user folded
+// without answering or approving the underlying terminal prompt.
+type MutedAsk struct {
+	Sig     string    `json:"sig,omitempty"`
+	MutedAt time.Time `json:"muted_at"`
 }
 
 type State struct {
-	Seq       int                `json:"seq"`
-	Triggers  []*Trigger         `json:"triggers"`
-	Threads   map[string]*Thread `json:"threads"`
-	Workers   map[string]*Worker `json:"workers"`
-	Entries   []*Entry           `json:"entries"`
-	Dismissed map[string]bool    `json:"dismissed,omitempty"`
-	Pinned    []string           `json:"pinned,omitempty"`
-	Timers    []*Timer           `json:"timers"`
-	Policies  []Policy           `json:"policies"`
-	Settings  Settings           `json:"settings"`
+	TaskFollowups    map[string]*TaskFollowup    `json:"-"`
+	ManagedWorktrees map[string]*ManagedWorktree `json:"-"`
+	Seq              int                         `json:"seq"`
+	Triggers         []*Trigger                  `json:"triggers"`
+	Threads          map[string]*Thread          `json:"threads"`
+	Workers          map[string]*Worker          `json:"workers"`
+	Entries          []*Entry                    `json:"entries"`
+	Dismissed        map[string]bool             `json:"dismissed,omitempty"`
+	MutedAsks        map[string]MutedAsk         `json:"muted_asks,omitempty"`
+	Pinned           []string                    `json:"pinned,omitempty"`
+	// Held: --opt/--check messages still waiting on the human that fell out
+	// of Entries (pending_hold.go). RemindedAt: the last daily reminder.
+	Held       []string  `json:"held,omitempty"`
+	RemindedAt time.Time `json:"reminded_at,omitempty"`
+	Timers     []*Timer  `json:"timers"`
+	Policies   []Policy  `json:"policies"`
+	Settings   Settings  `json:"settings"`
+
+	retiredRouters map[string]*retiredRouter
 }
 
-func defaultState(home string) *State {
+func defaultState() *State {
 	return &State{
-		Threads:   map[string]*Thread{},
-		Workers:   map[string]*Worker{},
-		Dismissed: map[string]bool{},
+		Threads:          map[string]*Thread{},
+		Workers:          map[string]*Worker{},
+		ManagedWorktrees: map[string]*ManagedWorktree{},
+		Dismissed:        map[string]bool{},
+		MutedAsks:        map[string]MutedAsk{},
 		Policies: []Policy{
 			{Source: "webhook:github", Action: "candidate"},
 			{Source: "webhook:feishu", Action: "candidate"},
 			{Source: "webhook:*", Action: "candidate"},
 		},
 		Settings: Settings{
-			RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
+			RouterKind: "claude", WorkerAgentSettings: WorkerAgentSettings{WorkerKind: "claude", WorkerCwd: "~"},
 			NotifyLevel: "quiet", StallMinutes: 12, ReplyChars: 200,
+			WorkerTitle: workerTitleTopic, AutoArchiveHours: defaultAutoArchiveHours,
+			AutoPickSeconds:    defaultAutoPickSeconds,
+			AutoApproveCommand: true,
 		},
 	}
 }
@@ -189,11 +367,30 @@ func (st *State) nextID(prefix string) string {
 }
 
 const maxPinned = 200
+const keepTriggers = 600
+const superSnapshotEntries = 200
+
+// keepEntries is how much of the conversation stays in memory; the rest is in SQLite.
+const keepEntries = 600
 
 func (st *State) trim() {
-	const keepTriggers, keepEntries = 600, 600
 	if n := len(st.Triggers); n > keepTriggers {
-		st.Triggers = append([]*Trigger(nil), st.Triggers[n-keepTriggers:]...)
+		cutoff := n - keepTriggers
+		visible := make(map[string]bool, superSnapshotEntries)
+		for _, e := range st.Entries[max(0, len(st.Entries)-superSnapshotEntries):] {
+			if id := receiptTriggerID(e); id != "" {
+				visible[id] = true
+			}
+		}
+		kept := make([]*Trigger, 0, keepTriggers)
+		for _, t := range st.Triggers[:cutoff] {
+			// Held self @-mention wakes await an in-flight verdict: never trim
+			// them from memory or the router could lose their release/revoke.
+			if t.Status == "queued" || t.Status == triggerStatusHeld || visible[t.ID] {
+				kept = append(kept, t)
+			}
+		}
+		st.Triggers = append(kept, st.Triggers[cutoff:]...)
 	}
 	if n := len(st.Entries); n > keepEntries {
 		st.Entries = append([]*Entry(nil), st.Entries[n-keepEntries:]...)
@@ -238,7 +435,7 @@ func (st *State) trigger(id string) *Trigger {
 }
 
 func (st *State) policyFor(source string) Policy {
-	if source == "chat" || source == "worker" || source == "timer" || source == "system" || source == "router" {
+	if source == "chat" || source == "worker" || source == "timer" || source == watchSource || source == "system" || source == "router" || source == taskFollowupSource || source == extFeedbackSource || source == autoPickSource || source == autoPickCorrectionSource {
 		return Policy{Source: source, Action: "respond"}
 	}
 	var wildcard *Policy
@@ -256,101 +453,14 @@ func (st *State) policyFor(source string) Policy {
 	return Policy{Source: source, Action: "candidate"}
 }
 
-// ---------------------------------------------------------------- timers
-
-// parseSpec returns the first run time for a timer spec.
-func parseSpec(spec string, now time.Time) (time.Time, error) {
-	f := strings.Fields(strings.TrimSpace(spec))
-	if len(f) < 2 {
-		return time.Time{}, fmt.Errorf("spec must be 'in 30m', 'every 2h', 'daily 09:00', 'weekdays 09:00', 'weekly mon,thu 09:00' or 'at 2026-11-18 09:00'")
+// hasPolicy: a rule in 来源策略 covers source (by name or a trailing *).
+func (st *State) hasPolicy(source string) bool {
+	for _, p := range st.Policies {
+		if p.Source == source || strings.HasSuffix(p.Source, "*") && strings.HasPrefix(source, strings.TrimSuffix(p.Source, "*")) {
+			return true
+		}
 	}
-	switch f[0] {
-	case "in", "every":
-		d, err := time.ParseDuration(f[1])
-		if err != nil || d < time.Minute {
-			return time.Time{}, fmt.Errorf("duration must be ≥1m, like 30m or 2h")
-		}
-		return now.Add(d), nil
-	case "daily", "weekdays", "weekly":
-		days, clock, err := clockSpec(f)
-		if err != nil {
-			return time.Time{}, err
-		}
-		next := time.Date(now.Year(), now.Month(), now.Day(), clock.Hour(), clock.Minute(), 0, 0, now.Location())
-		for !next.After(now) || !days[next.Weekday()] {
-			next = next.AddDate(0, 0, 1)
-		}
-		return next, nil
-	case "at":
-		t, err := time.ParseInLocation("2006-01-02 15:04", strings.Join(f[1:], " "), now.Location())
-		if err != nil {
-			return time.Time{}, fmt.Errorf("at needs 'YYYY-MM-DD HH:MM'")
-		}
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("unknown spec %q", f[0])
-}
-
-var weekdayNames = map[string]time.Weekday{"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday, "thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday}
-
-// clockSpec reads the days and time of day of a daily / weekdays / weekly spec.
-func clockSpec(f []string) (map[time.Weekday]bool, time.Time, error) {
-	days := map[time.Weekday]bool{}
-	clockAt := 1
-	switch f[0] {
-	case "daily":
-		for d := time.Sunday; d <= time.Saturday; d++ {
-			days[d] = true
-		}
-	case "weekdays":
-		for d := time.Monday; d <= time.Friday; d++ {
-			days[d] = true
-		}
-	case "weekly":
-		if len(f) < 3 {
-			return nil, time.Time{}, fmt.Errorf("weekly needs days and HH:MM, like 'weekly mon,thu 09:00'")
-		}
-		for _, n := range strings.Split(strings.ToLower(f[1]), ",") {
-			d, ok := weekdayNames[strings.TrimSpace(n)]
-			if !ok {
-				return nil, time.Time{}, fmt.Errorf("unknown day %q (mon tue wed thu fri sat sun)", n)
-			}
-			days[d] = true
-		}
-		clockAt = 2
-	}
-	t, err := time.Parse("15:04", f[clockAt])
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("%s needs HH:MM", f[0])
-	}
-	return days, t, nil
-}
-
-// advance moves a fired timer to its next run; one-shot timers are disabled.
-func (t *Timer) advance(now time.Time) {
-	f := strings.Fields(t.Spec)
-	switch f[0] {
-	case "every":
-		d, _ := time.ParseDuration(f[1])
-		next := t.NextRun
-		for !next.After(now) {
-			next = next.Add(d)
-		}
-		t.NextRun = next
-	case "daily", "weekdays", "weekly":
-		days, _, err := clockSpec(f)
-		if err != nil {
-			t.Enabled = false
-			return
-		}
-		next := t.NextRun
-		for !next.After(now) || !days[next.Weekday()] {
-			next = next.AddDate(0, 0, 1)
-		}
-		t.NextRun = next
-	default:
-		t.Enabled = false
-	}
+	return false
 }
 
 // migrateReply turns the old word limit into characters (it counted two

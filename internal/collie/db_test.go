@@ -2,11 +2,57 @@ package collie
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Everything the super-agent keeps must survive a restart.
+func TestAutoApproveCommandDefaultsOnAndKeepsOptOut(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Settings.AutoApproveCommand {
+		t.Fatal("auto-approve must be on for a new state")
+	}
+	// Old settings did not contain this key when it was false.
+	if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('settings','{"router_kind":"claude"}')`); err != nil {
+		t.Fatal(err)
+	}
+	st, err = loadState(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Settings.AutoApproveCommand {
+		t.Fatal("an old settings record without the key must inherit the enabled default")
+	}
+
+	st.Settings.AutoApproveCommand = false
+	if err := saveState(db, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := db.QueryRow(`SELECT v FROM kv WHERE k='settings'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw, `"auto_approve_command":false`) {
+		t.Fatalf("explicit opt-out was not persisted: %s", raw)
+	}
+	st, err = loadState(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Settings.AutoApproveCommand {
+		t.Fatal("explicit opt-out must survive reload")
+	}
+}
+
 func TestStateRoundTrip(t *testing.T) {
 	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
 	if err != nil {
@@ -15,7 +61,7 @@ func TestStateRoundTrip(t *testing.T) {
 	defer db.Close()
 	now := time.Now().Truncate(time.Second)
 
-	st := defaultState("/home/x")
+	st := defaultState()
 	st.Seq = 7
 	st.Triggers = append(st.Triggers, &Trigger{ID: "t1", Source: "chat", Thread: mainThread, Text: "hi", At: now, Status: "queued"})
 	st.Threads[mainThread] = &Thread{ID: mainThread, LastAt: now}
@@ -27,7 +73,7 @@ func TestStateRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := loadState(db, "/home/x")
+	got, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +85,7 @@ func TestStateRoundTrip(t *testing.T) {
 	if err := saveState(db, got, []string{"m3"}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = loadState(db, "/home/x")
+	got, _ = loadState(db)
 	if len(got.Timers) != 0 {
 		t.Fatalf("deleted timer came back")
 	}

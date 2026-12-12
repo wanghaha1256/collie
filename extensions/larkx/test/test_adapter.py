@@ -1,0 +1,493 @@
+"""The larkx adapter without a Feishu account (extensions/larkx/README.md, 测试).
+
+LARKX_UPSTREAM is a folder holding LarkAgentX's larkx/ at the pinned
+commit; the Python running this has requirements.txt installed.
+"""
+import os
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ADAPTER = os.path.join(os.path.dirname(HERE), "pkg", "adapter")
+UPSTREAM = os.environ.get("LARKX_UPSTREAM", "")
+sys.path.insert(0, ADAPTER)
+
+import richtext  # noqa: E402
+
+if not UPSTREAM:
+    raise unittest.SkipTest("LARKX_UPSTREAM not set")
+
+import lark  # noqa: E402
+
+U = lark.load_upstream(UPSTREAM, tempfile.mkdtemp(), "feishu")
+from protobuf_to_dict import protobuf_to_dict  # noqa: E402
+
+E = U.L.entities.RichTextElement
+FOOTER = "🤖 AI 代答，仅供参考 · Claude Code · Opus 5.5 · 12秒"
+
+
+def tree(rt):
+    """The post as nested (tag, text, children) for checking."""
+    els = rt.elements.dictionary
+
+    def node(eid):
+        el = els[eid]
+        text = ""
+        if el.tag == richtext.TAG_TEXT:
+            p = E.TextProperty()
+            p.ParseFromString(el.property)
+            text = p.content
+        elif el.tag == richtext.TAG_A:
+            p = E.AnchorProperty()
+            p.ParseFromString(el.property)
+            text = p.href
+        return (el.tag, text, [node(k) for k in el.childIds])
+
+    return [node(e) for e in rt.elementIds]
+
+
+class Outbox(unittest.TestCase):
+    def test_failed_claim_can_retry_the_same_ref(self):
+        from main import Extension
+        from peer import Error
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as data:
+            ext = Extension()
+            ext.data, ext.account, ext.lark = data, "test-account", lark
+            posts = []
+            ext.backend = types.SimpleNamespace(post=lambda *args: posts.append(args) or "sent-id")
+            request = {"ref": "test-ref", "chat": "test-chat", "text": "answer"}
+
+            with patch.object(ext, "_write_json_locked", side_effect=OSError("disk unavailable")):
+                with self.assertRaises(Error) as exc:
+                    ext.send(request)
+                self.assertEqual(exc.exception.code, "not_ready")
+                self.assertEqual(posts, [])
+            self.assertEqual(ext.send(request), {"message_id": "sent-id"})
+            self.assertEqual(ext.send(request), {"message_id": "sent-id"})
+            self.assertEqual(ext._read_sent()["test-ref"]["id"], "sent-id")
+            self.assertEqual(len(posts), 1)
+
+
+class Blocks(unittest.TestCase):
+    def test_markdown(self):
+        md = "# 标题\n\n第一段 `x = 1` 和 **粗** 与 *斜*\n> 引用一\n> 引用二\n```py\nprint(1)\n\n```\n- 项目\n见 [文档](https://example.com/d) 或 https://example.com/x。"
+        b = richtext.blocks(md, FOOTER)
+        self.assertEqual(b[0], ("p", [("text", "标题", richtext.BOLD)]))
+        self.assertEqual(b[1], ("p", []))
+        self.assertEqual(b[2][1][1], ("code", "x = 1"))
+        self.assertIn(("text", "粗", richtext.BOLD), b[2][1])
+        self.assertIn(("text", "斜", richtext.ITALIC), b[2][1])
+        self.assertEqual(b[3][0], "quote")
+        self.assertEqual(len(b[3][1]), 2)
+        self.assertEqual(b[4], ("code", "py", ["print(1)", ""]))
+        self.assertEqual(b[5], ("p", [("text", "• 项目", {})]))
+        self.assertIn(("a", "文档", "https://example.com/d"), b[6][1])
+        self.assertIn(("a", "https://example.com/x", "https://example.com/x"), b[6][1])
+        self.assertEqual(b[-1], ("quote", [[("text", FOOTER, {})]]))
+
+    def test_plain_stays(self):
+        for s in ["a * b * c", "snake_case_name", "2*3=6", "| a | b |"]:
+            self.assertEqual(richtext.pieces_text(richtext.blocks(s)[0][1]), s)
+
+    def test_unclosed_fence(self):
+        b = richtext.blocks("```\nx")
+        self.assertEqual(b, [("code", "", ["x"])])
+
+
+class Build(unittest.TestCase):
+    def test_proto(self):
+        rt = richtext.build(U.L, "看 `go test` 和 [链接](https://example.com)\n```go\nfmt.Println()\n```", FOOTER)
+        t = tree(rt)
+        self.assertEqual([n[0] for n in t], [richtext.TAG_P, richtext.TAG_CODE_BLOCK_V2, richtext.TAG_QUOTE])
+        p = t[0][2]
+        self.assertEqual(p[1][0], richtext.TAG_CODE)
+        self.assertEqual(p[1][2][0][1], "go test")
+        self.assertEqual(p[3], (richtext.TAG_A, "https://example.com", []))
+        self.assertEqual(len(rt.anchorIds), 1)
+        cb = E.CodeBlockV2Property()
+        cb.ParseFromString(rt.elements.dictionary[rt.elementIds[1]].property)
+        self.assertEqual(cb.language, E.CodeBlockV2Property.Language.Value("GO"))
+        self.assertEqual(cb.contents[0].contents[0].content, "fmt.Println()")
+        quote = t[2][2]
+        self.assertEqual(quote[0][2][0][1], FOOTER)
+        self.assertTrue(rt.innerText.endswith(FOOTER))
+
+    def test_inline_emoji_round_trip(self):
+        catalog = {"Lark_Emoji_Frown_0": ("皱眉", "https://sf3-cn.feishucdn.com/obj/lark-reaction-cn/emoji_frown.png")}
+        text = "前[皱眉][未知]后 `[皱眉]`\n```\n[皱眉]\n```"
+        rt = richtext.build(U.L, text, emojis=lambda: catalog)
+        encoded = [E.EmotionProperty.FromString(el.property).key for el in rt.elements.dictionary.values()
+                   if el.tag == E.EMOTION]
+        self.assertEqual(encoded, ["Lark_Emoji_Frown_0"])
+        self.assertEqual(rt.innerText, "前[皱眉][未知]后 [皱眉]\n[皱眉]")
+        self.assertEqual(richtext.to_text(U.L, protobuf_to_dict(rt), emojis=catalog), text)
+
+    def test_back_to_text(self):
+        rt = richtext.build(U.L, "第一行 `c`\n> 引\n```\nx\n```", FOOTER)
+        text = richtext.to_text(U.L, protobuf_to_dict(rt))
+        self.assertEqual(text, "第一行 `c`\n> 引\n```\nx\n```\n> " + FOOTER)
+
+    def test_mention_spans_track_final_text(self):
+        rich = at_between("🙂 /ai   ", "u_me", "我", " 问题")
+        text, mentions = richtext.to_text_with_mentions(U.L, rich)
+        self.assertEqual(text, "🙂 /ai   @我 问题")
+        self.assertEqual(len(mentions), 1)
+        span = mentions[0]
+        self.assertEqual(text[span["start"]:span["end"]], "@我")
+        self.assertEqual(span["start"], len("🙂 /ai   "))
+
+        typed = "@我 手打 "
+        rich = at_between(typed, "u_me", "我", " /ai")
+        text, mentions = richtext.to_text_with_mentions(U.L, rich)
+        self.assertEqual(mentions[0]["start"], len(typed), "typed display text is not the structured mention")
+        self.assertEqual(text[mentions[0]["start"]:mentions[0]["end"]], "@我")
+        text, dropped = richtext.to_text_with_mentions(U.L, rich, drop_at="u_me")
+        self.assertEqual((text, dropped), (typed + " /ai", []))
+
+        rich = at_between("@我 前", "u_b", "乙", "\n\n\n后")
+        text, mentions = richtext.to_text_with_mentions(U.L, rich)
+        self.assertEqual(text, "@我 前@乙\n\n后")
+        self.assertEqual(text[mentions[0]["start"]:mentions[0]["end"]], "@乙")
+
+    def test_mention_after_trigger_only_at_immediate_position(self):
+        span = {"target": "other", "start": len("/ai   "), "end": len("/ai   @乙")}
+        self.assertTrue(richtext.mention_after_trigger("/ai   @乙 问题", [span], "/ai"))
+        self.assertFalse(richtext.mention_after_trigger("/ai 帮我回 @乙", [{"target": "other", "start": 8, "end": 10}], "/ai"))
+        self.assertFalse(richtext.mention_after_trigger("/ai   @所有人", [dict(span, target="all")], "/ai"))
+
+    def test_docs_container_and_list(self):
+        """Feishu's rich editor wraps posts in a DOCS (22) root element; it must not prepend [文档] or glue list items."""
+        rt = U.L.entities.RichText()
+        els = rt.elements.dictionary
+        els["1"].tag = E.DOCS
+        els["1"].childIds.extend(["2", "4"])
+        els["2"].tag = E.P
+        els["2"].childIds.append("3")
+        els["3"].tag, els["3"].property = E.TEXT, E.TextProperty(content="/ai 整理文档").SerializeToString()
+        els["4"].tag = E.UL
+        els["4"].childIds.extend(["5", "7"])
+        els["5"].tag = E.LI
+        els["5"].childIds.append("6")
+        els["6"].tag, els["6"].property = E.A, E.AnchorProperty(href="https://example.com/1", textContent="https://example.com/1").SerializeToString()
+        els["7"].tag = E.LI
+        els["7"].childIds.append("8")
+        els["8"].tag, els["8"].property = E.A, E.AnchorProperty(href="https://example.com/2", textContent="https://example.com/2").SerializeToString()
+        rt.elementIds.append("1")
+
+        text = richtext.to_text(U.L, protobuf_to_dict(rt))
+        self.assertEqual(text, "/ai 整理文档\n- https://example.com/1\n- https://example.com/2")
+        self.assertTrue(lark.is_request(text, "/ai"))
+
+
+class FakeClient:
+    def __init__(self, answer):
+        self.answer = answer
+        self.sent = []
+        self.thread = False
+
+    def _gateway_post(self, packet):
+        self.sent.append(packet)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def is_thread_chat(self, chat):
+        return self.thread
+
+
+def answer(mid="", status=0):
+    resp = U.P.PutMessageResponse()
+    if mid:
+        resp.message.id = mid
+    pkt = U.P.Packet()
+    pkt.status = status
+    if mid:
+        pkt.payload = resp.SerializeToString()
+    return pkt.SerializeToString()
+
+
+class Post(unittest.TestCase):
+    def feishu(self, ans):
+        f = lark.Feishu(U, "feishu", lambda d: None)
+        f.client = FakeClient(ans)
+        return f
+
+    def sent(self, f):
+        pkt = f.client.sent[-1]
+        req = U.L.messages.PutMessageRequest()
+        req.ParseFromString(pkt.payload)
+        return pkt, req
+
+    def test_verified_bot_dm_uses_literal_text_and_bound_account(self):
+        f = self.feishu(answer("7010"))
+        f.client.auth = types.SimpleNamespace(user_id="987")
+        text = "**原样发送**"
+        self.assertEqual(f.post_bot_dm_text("feishu:987", "123", text), "7010")
+        _, req = self.sent(f)
+        self.assertEqual(req.type, lark.MSG_TEXT)
+        self.assertEqual(req.chatId, "123")
+        self.assertEqual(req.content.richText.innerText, text)
+        self.assertIn(req.cid, f.own_cids)
+        with self.assertRaises(lark.NotSent):
+            f.post_bot_dm_text("feishu:changed", "123", text)
+        self.assertEqual(len(f.client.sent), 1)
+
+    def test_bot_dm_proof_requires_a_private_robot_chat_and_the_account_sender(self):
+        f = self.feishu(answer())
+        f.client.auth = types.SimpleNamespace(user_id="987")
+        f.me = "987"
+        f.chat_info = lambda _: {"type": lark.CHAT_P2P}
+        f.chatters = lambda _: {"987": ("本人", "", False), "bot": ("机器人", "", True)}
+        row = {"chat_id": "123", "owner": True, "sender": "987", "text": "code"}
+        f.inbox_recent = lambda *_: {"messages": [row]}
+        self.assertTrue(f.verify_bot_dm("feishu:987", "123", "code"))
+        self.assertFalse(f.verify_bot_dm("feishu:wrong", "123", "code"))
+        self.assertFalse(f.verify_bot_dm("feishu:987", "321", "code"))
+        row["sender"] = "bot"
+        self.assertFalse(f.verify_bot_dm("feishu:987", "123", "code"))
+        row["sender"] = "987"
+        f.chat_info = lambda _: {"type": 2}
+        self.assertFalse(f.verify_bot_dm("feishu:987", "123", "code"))
+
+    def test_post(self):
+        f = self.feishu(answer("7001"))
+        self.assertEqual(f.post("oc_1", "**好**", FOOTER), "7001")
+        pkt, req = self.sent(f)
+        self.assertEqual((pkt.cmd, req.type, req.chatId), (5, 2, "oc_1"))
+        self.assertFalse(req.rootId)
+        self.assertEqual(tree(req.content.richText)[-1][0], richtext.TAG_QUOTE)
+        self.assertIn(req.cid, f.own_cids)
+        self.assertIsNone(f.normalize({"msg_id": "7001", "chat_id": "oc_1", "from_id": "u", "msg_type": 2, "cid": req.cid}))
+
+    def test_react(self):
+        f = self.feishu(answer("1"))
+        asked = []
+        f.client.api = lambda name, data: asked.append((name, data))
+        f.react("7001")
+        f.react("doc:d1")
+        self.assertEqual(asked, [("reactions.PutReactionRequest", {"messageId": "7001", "reactionType": "OnIt"})])
+
+    def test_mark_working_uses_configured_reaction_then_default(self):
+        import threading
+
+        f = self.feishu(answer("1"))
+        asked, reacted = [], threading.Event()
+
+        def api(_, data):
+            asked.append((data["messageId"], data["reactionType"]))
+            reacted.set()
+
+        f.client.api = api
+        f.working_reaction = "DONE"
+        f.mark_working("7001")
+        self.assertTrue(reacted.wait(2), "configured reaction was not sent")
+        reacted.clear()
+        f.working_reaction = ""
+        f.mark_working("7002")
+        self.assertTrue(reacted.wait(2), "default reaction was not sent")
+        self.assertEqual(asked, [("7001", "DONE"), ("7002", "OnIt")])
+
+    def test_folded(self):
+        f = self.feishu(answer("1"))
+        f.client.api = lambda name, data: {"cards": {"c1": {"parentCardId": 1000000000000000001}, "c2": {"parentCardId": 0}}}
+        self.assertEqual((f.folded("c1"), f.folded("c2"), f.folded("c3")), (True, False, None))
+
+    def test_is_request(self):
+        for text, ok in [("/ai 总结一下", True), ("  /AI：查查", True), ("/ai", True), ("/ai\n第二行", True),
+                         ("/aide 不算", False), ("说 /ai", False), ("/a", False)]:
+            self.assertEqual(lark.is_request(text, "/ai"), ok, text)
+        self.assertFalse(lark.is_request("/ai 你好", ""))
+
+    def test_own_request_marked_at_once(self):
+        import threading
+        import time
+
+        f = self.feishu(answer("1"))
+        f.me, f.trigger = "u_me", "/ai"
+        f.user_name = lambda uid, chat: ""
+        f.names.get = lambda key, look: ""
+        asked, done = [], threading.Event()
+
+        def api(name, data):
+            asked.append((time.monotonic(), name, data))
+            done.set()
+
+        f.client.api = api
+        rt = protobuf_to_dict(richtext.build(U.L, "/ai 今天有什么会"))
+        msg = {"msg_id": "9", "chat_id": "c", "from_id": "u_me", "msg_type": 4, "chat_type": 1, "content_data": {"richText": rt},
+               "create_time": int(time.time())}
+        got = time.monotonic()
+        f._deliver(dict(msg), lambda m: None, got)
+        self.assertTrue(done.wait(2))
+        self.assertLess((asked[0][0] - got) * 1000, 20, "the reaction request goes out within 20ms")
+        self.assertEqual(asked[0][1:], ("reactions.PutReactionRequest", {"messageId": "9", "reactionType": "OnIt"}))
+        f.mark_working("9")  # Collie's own channel.working afterwards
+        time.sleep(0.05)
+        self.assertEqual(len(asked), 1, "marked once")
+        f._deliver(dict(msg, msg_id="10", from_id="u_other"), lambda m: None, got)
+        time.sleep(0.05)
+        self.assertEqual(len(asked), 1, "someone else's /ai waits for Collie's decision")
+
+    def test_marked_only_when_taken(self):
+        """Marked 在做了 only where Collie will take the request: as strict as the hub."""
+        import time
+
+        f = self.feishu(answer("1"))
+        f.me, f.trigger = "u_me", "/ai"
+        asked = []
+        f.client.api = lambda name, data: asked.append(data["messageId"])
+        f.react = lambda mid, *_args: asked.append(mid)
+        now = int(time.time())
+
+        def msg(mid, text, **kw):
+            rt = protobuf_to_dict(richtext.build(U.L, text))
+            m = {"msg_id": mid, "chat_id": "c", "from_id": "u_me", "msg_type": 4, "chat_type": 1,
+                 "content_data": {"richText": rt}, "create_time": now}
+            m.update(kw)
+            return m
+
+        f._quick(msg("1", "/ai 好"), None)
+        f._quick(msg("2", "/ai 旧的", create_time=now - 3600), None)  # history
+        f.own_cids["c-ours"] = True
+        f._quick(msg("3", "/ai 回声", cid="c-ours"), None)  # this adapter's own post
+        post = msg("4", "/ai 帖子", msg_type=2)
+        post["content_data"]["title"] = "标题"  # Collie reads "**标题**\n/ai …": no request
+        f._quick(post, None)
+        f.ignored = True
+        f._quick(msg("5", "/ai 被忽略"), None)
+        time.sleep(0.1)
+        self.assertEqual(asked, ["1"])
+
+    def test_reply_in_topic(self):
+        f = self.feishu(answer("7002"))
+        f.recent["m_child"] = ("m_root", "问")
+        f.post("oc_1", "答", "", "m_child")
+        _, req = self.sent(f)
+        self.assertEqual((req.rootId, req.parentId, req.isReplyInThread), ("m_root", "m_root", True))
+        f.client.thread = True
+        f.recent["m_new"] = ("", "新话题")
+        f.post("oc_1", "答", "", "m_new")
+        _, req = self.sent(f)
+        self.assertEqual((req.rootId, req.isReplyInThread), ("m_new", False))
+
+    def test_outcomes(self):
+        import requests
+
+        with self.assertRaises(lark.NotSent):
+            self.feishu(answer(status=10008)).post("c", "x")
+        with self.assertRaises(lark.Unsure):
+            self.feishu(answer()).post("c", "x")
+        with self.assertRaises(lark.Unsure):
+            self.feishu(requests.exceptions.ReadTimeout("slow")).post("c", "x")
+        with self.assertRaises(lark.NotSent):
+            self.feishu(requests.exceptions.ConnectTimeout("no route")).post("c", "x")
+
+
+class Normalize(unittest.TestCase):
+    def test_text(self):
+        f = lark.Feishu(U, "feishu", lambda d: None)
+        f.me, f.self_chat = "u_me", "c_self"
+        f.user_name = lambda uid, chat: {"u_me": "我", "u_a": "甲"}.get(uid, "")
+        f.chat_info = lambda chat: {"name": "示例群", "isRemind": chat != "c_g"}
+        f.folded = lambda chat: chat == "c_g"
+        rt = richtext.build(U.L, "你好 `x`")
+        content = {"richText": protobuf_to_dict(rt)}
+        m = f.normalize({"msg_id": "1", "chat_id": "c_g", "from_id": "u_a", "msg_type": 4, "chat_type": 2,
+                         "content_data": content, "root_id": "0", "create_time": 1764000000})
+        self.assertEqual((m["text"], m["chat_kind"], m["chat"], m["owner"], m["sender_name"]), ("你好 `x`", "group", "示例群", False, "甲"))
+        self.assertEqual(m["at"], "2025-11-24T16:00:00Z")
+        self.assertTrue(m["muted"], "isRemind off is 免打扰")
+        self.assertTrue(m["folded"])
+        m = f.normalize({"msg_id": "2", "chat_id": "c_self", "from_id": "u_me", "msg_type": 4, "chat_type": 1,
+                         "content_data": content, "parent_id": "1"})
+        self.assertEqual((m["chat_kind"], m["owner"], m["quote"]), ("self", True, "你好 `x`"))
+        self.assertFalse(m["muted"])
+        self.assertFalse(m["folded"])
+        self.assertIsNone(f.normalize({"msg_id": "3", "chat_id": "c", "from_id": "u", "msg_type": 6}))
+        card = {"cardHeader": {"title": "分析中"}, "jsonCard": '{"body":{}}'}
+        m = f.normalize({"msg_id": "4", "chat_id": "c_g", "from_id": "u_a", "msg_type": 14, "chat_type": 2, "content_data": card})
+        self.assertEqual(m["text"], "[卡片] 分析中", "a card shows its title, not its JSON")
+        self.assertNotIn("chat_tags", m, "a plain group has no tags")
+        f.chat_info = lambda chat: {"name": "[纸飞机][测试版] 预览画布调整尺寸后，缩略图仍显示调整前的比例 - [缺...",
+                                    "description": "https://meego.example/paper-plane/issue/detail/1001?panel=summary"}
+        m = f.normalize({"msg_id": "5", "chat_id": "c_m", "from_id": "u_a", "msg_type": 14, "chat_type": 2, "content_data": card})
+        self.assertEqual(m["chat_tags"], ["meego-issue"], "a Meego group whose cut name lost its tag")
+
+
+class ChatTags(unittest.TestCase):
+    def test_meego(self):
+        story = "https://meego.example/paper-plane/story/detail/1002?panel=summary"
+        for info, want in [
+            ({"name": "纸飞机画布增加网格线 - [需求同步群]", "description": story}, ["meego-story"]),
+            ({"name": "纸飞机画布增加网格线", "description": story}, ["meego-story"]),
+            ({"name": "闪退 - [缺陷同步群]"}, ["meego-issue"]),
+            ({"name": "[纸飞机][测试版][1003] 缩略图...", "description": " https://project.feishu.cn/space/issue/detail/42 "}, ["meego-issue"]),
+            # A link someone wrote into a description among other words is not Meego's.
+            ({"name": "纸飞机画布体验反馈", "description": "需求见 " + story}, []),
+            ({"name": "纸飞机演示反馈群", "description": "https://meego.example/paper-plane/issue/homepage"}, []),
+            ({"name": "示例读书群", "description": ""}, []),
+        ]:
+            self.assertEqual(lark.chat_tags(info), want, info["name"])
+
+
+def at_rich(uid, name, text):
+    """A received rich text: an @ (a real AT element) and then text."""
+    rt = U.L.entities.RichText()
+    para = rt.elements.dictionary["1"]
+    para.tag, para.property = richtext.TAG_P, E.ParagraphProperty().SerializeToString()
+    at = rt.elements.dictionary["2"]
+    at.tag, at.property = richtext.TAG_AT, E.AtProperty(userId=uid, content="@" + name).SerializeToString()
+    tx = rt.elements.dictionary["3"]
+    tx.tag, tx.property = richtext.TAG_TEXT, E.TextProperty(content=text).SerializeToString()
+    para.childIds.extend(["2", "3"])
+    rt.elementIds.append("1")
+    return protobuf_to_dict(rt)
+
+
+def at_between(prefix, uid, name, suffix):
+    """A real AT element between two plain-text elements."""
+    rt = U.L.entities.RichText()
+    para = rt.elements.dictionary["1"]
+    para.tag, para.property = richtext.TAG_P, E.ParagraphProperty().SerializeToString()
+    before = rt.elements.dictionary["2"]
+    before.tag, before.property = richtext.TAG_TEXT, E.TextProperty(content=prefix).SerializeToString()
+    at = rt.elements.dictionary["3"]
+    at.tag, at.property = richtext.TAG_AT, E.AtProperty(userId=uid, content="@" + name).SerializeToString()
+    after = rt.elements.dictionary["4"]
+    after.tag, after.property = richtext.TAG_TEXT, E.TextProperty(content=suffix).SerializeToString()
+    para.childIds.extend(["2", "3", "4"])
+    rt.elementIds.append("1")
+    return protobuf_to_dict(rt)
+
+
+class Methods(unittest.TestCase):
+    def test_used_methods_exist(self):
+        """Every method the adapter calls on itself is there: tests that stub some must not hide a lost one."""
+        import ast
+        import inspect
+
+        classes = [ast.parse(inspect.getsource(cls)).body[0] for cls in lark.Feishu.__mro__ if cls is not object]
+        defined = {node.name for cls in classes for node in cls.body if isinstance(node, ast.FunctionDef)}
+        called = {node.func.attr for cls in classes for node in ast.walk(cls)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"}
+        self.assertEqual(called - defined - {"names", "client"}, set())
+
+    def test_real_names_unstubbed(self):
+        f = lark.Feishu(U, "feishu", lambda d: None)
+        f.me = "u_me"
+
+        class Client:
+            def get_user_name(self, uid, chat):
+                return {"u_me": "示例甲"}.get(uid)
+
+            def api(self, name, data):
+                return {"chatters": {"u_me": {"name": "示例甲"}}}
+
+        f.client = Client()
+        self.assertEqual(f.user_name("u_me", "c"), "示例甲")
+        self.assertEqual(f.dm_name("c", f.peer("c")), "示例甲（我）")

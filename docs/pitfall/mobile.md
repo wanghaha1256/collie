@@ -1,0 +1,42 @@
+# 手机界面（`web/app.css`、`web/app.js`）
+
+## 什么算手机
+
+单栏布局的条件是 `(max-width: 760px), (max-height: 500px) and (pointer: coarse)`：横着拿的手机宽 800 多，但只有 390 高，放两栏时对话区只剩一百来像素，键盘一弹就是 0。`narrow()` 和 `app.css` 里所有单栏规则用同一个查询，改一处要改全部。终端字号（`fitTerm`）只看宽度，不在此列。
+
+横屏还要避开左右的刘海：`.side`、`.view`、底部弹层、看图和文件面板都加了 `env(safe-area-inset-left/right)`。宽 761–1000 CSS px、高至少 501 CSS px 的粗指针窗口使用可折叠侧栏，扣除右安全区后给主栏留 500 CSS px。这个区间把安全区留在各行的控件和内容旁，标题栏、页签和阅读区的背景铺到边缘。侧栏收起状态与桌面拖拽宽度分别保存。
+
+宽至少 761 CSS px 的非粗指针窗口也能用顶栏按钮收起或展开会话列表。桌面和宽屏触屏共用收起状态。桌面再次展开时按窗口宽度恢复侧栏，并给主栏留出至少 420 CSS px（右侧面板并排时）。空间不足以同时显示两块右侧面板时，保留文件预览。工作台和独立文件阅读页沿用各自的桌面布局。
+
+## 键盘
+
+- Android 按 `interactive-widget=resizes-content` 缩小整个视口；iOS 不认它，只缩 `visualViewport`，`innerHeight` 和 `dvh` 都不变。所以高度一律用 `setVH` 维护的 `--vh` / `--vtop`，底部弹层用 `margin-bottom: calc(100dvh - var(--vh) - var(--vtop))` 抬到键盘上面。
+- 「键盘是否打开」只能在 iOS 上判断（`innerHeight - visualViewport.height > 120`，排除双指缩放），结果写成 `<html class="kb-open">`，用来去掉被键盘挡住的底部安全区留白。
+- 手机横屏输入时用 `:has(textarea:focus)` 收起标题栏，不要用高度媒体查询：iOS 键盘不改变视口高度。顶部派出的 Agent 条带不再随输入聚焦或短屏自动隐藏，改为由主对话右上角菜单里的双端独立开关控制。
+- 输入框低于 16px 时 iOS 聚焦会放大页面。全局规则用了 `:where()`，任何自带 `font` 简写的输入框（登录、记忆编辑）都会把它盖掉，要在 `(pointer: coarse)` 里单独补上。
+
+## 停在底部
+
+对话停在最新一条时，下面的东西变高（输入框长高、待确认托盘、附件）会把最新消息顶到输入框下面。`ResizeObserver` 盯着 `.viewer`、`#log`、`#screen`，高度变小且之前在底部就贴回底部。一帧里可能连着缩好几次，滚动事件还没来得及更新 `_atBottom`，所以同时按旧高度再判断一次。
+
+## 长按
+
+侧栏长按 500ms 弹菜单。手指抬起时 Chromium 会补发 `mousedown` 和 `click`，`mousedown` 会把刚弹出的菜单关掉，所以菜单弹出后要在 `touchend` 上 `preventDefault()`。行上还要 `user-select: none`，否则长按会选中文字。无头 Chromium 不发 `contextmenu`，真机 Android 可能会发，两条路都要能用。
+
+## 返回
+
+PWA 没有浏览器的返回按钮，靠系统返回手势走 `history`。从通知或链接直接打开某个会话时，历史只有一条，返回会直接退出 app。所以手机冷启动到深链时，先在下面垫一条 `#/`。
+
+盖在页面上的面板（回复串抽屉、文件预览）也要在历史里占一步，否则返回手势会把下面那一页也带走。打开时 `layerStep` 用 `pushState` 压一条同 hash 的历史，`history.state` 里的 `run` / `file` 记着这一步开着哪些面板（只记还开着的）。返回时 `route()` 看到 hash 没变，就按 `history.state` 开关面板（`syncRun`、`syncFile`）：回到打开那一步之前就关掉，前进到那一步就重新打开。手动关面板（返回按钮、×、Esc）时，如果当前这一步就是它打开的那一步，走 `history.back()` 收回这一步，不留空步；如果不是（比如桌面上抽屉和文件都开着，关的是下面那个），就直接关掉，并记下这一步（`runShut` / `fileShut`），之后再退回来也不重新打开。
+
+从「任务」打开「记忆」时，把当前 Tab、分组折叠和滚动位置写到原聊天历史项。返回该历史项时恢复任务面板，手动关闭面板时清掉这项记录。
+
+子页顶栏回到父页的入口（例如工作台模块左上角的「‹ 工作台」）不能直接按 `<a href="#/wb">` 新压一条历史，否则回到父页后再点返回或系统返回手势会退回刚才的模块，形成循环。`app.js` 在 `navTrail` 和 `history.state.colliePrev` 里记录每一步的上一条地址，`goWbHome()` 在上一条就是目标父页时走 `history.back()`，否则替换当前步。手机上的模块返回优先回到上一条工作台父页（今天、模块或设置），从深链打开时回模块列表。
+
+## 测量
+
+44px 主要控件点击区域只适用于上述手机单栏断点或 `(pointer: coarse)` 粗指针环境，严禁作为桌面全局控件高度。桌面控件必须使用 `docs/design/DESIGN_SYSTEM.md`「控件尺寸与触控热区」列出的 32–34px 尺寸体系；原型稿或评审要求与该文件冲突时，一律以该文件为准。自动几何检查必须分别报告手机触控热区和桌面控件高度，不能用「全端至少 44px」作为通过条件。
+
+演示站（`sh scripts/demo.sh`，`python3 -m http.server -d docs/demo`）就是真实前端，可以用 Playwright 的手机模拟（`isMobile`、`hasTouch`、iOS/Android UA）和 CDP `Emulation.setSafeAreaInsetsOverride` 模拟刘海。量的是点击区域（主要控件不小于 44px，视觉小的圆按钮用 `::after` 扩大热区）、小于 12px 的字、超出视口的元素和横向滚动。iOS 键盘只能把 `--vh` 改小来模拟，Playwright 缩小视口相当于 Android 的行为。
+
+本地构建演示站后，用 `COLLIE_TEST_CDP=http://127.0.0.1:9222 node --test scripts/test/foldable-layout.test.mjs` 跑折叠屏回归，端口使用实际的 Chrome CDP 端口。Playwright 安装在其他目录时，可用 `COLLIE_TEST_PLAYWRIGHT` 指定模块路径。回归覆盖 709/768/820 触屏、1024 平板和 900/1440 桌面，以及切页、键盘开关、侧栏标题和模拟安全区。

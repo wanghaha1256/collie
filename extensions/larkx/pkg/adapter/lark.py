@@ -1,0 +1,484 @@
+"""Feishu sign-in, message normalization and sending through LarkAgentX."""
+import collections
+import doc_feed
+import importlib
+import logging
+import os
+import re
+import sys
+import threading
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import actions
+import history
+import lark_inbox
+from lark_send import FeishuSending
+import message_view
+import request_context
+import richtext
+from lark_conversations import (
+    CHAT_P2P, CHAT_TOPICS, CHATTER_USER, MSG_FILE, MSG_IMAGE, MSG_SYSTEM, MSG_TEXT, READ_BATCH, RECENT_MOST,
+    WORKING_REACTION, FeishuConversations, NotSent, Unsure, is_request, picture_url, unread_of,
+)
+from lark_ws import PushStream
+from link_preview_fetch import LinkPreviews
+
+log = logging.getLogger("larkx")
+
+QR_WAITING, QR_SCANNED, QR_DONE, QR_EXPIRED, QR_FAILED = "waiting", "scanned", "done", "expired", "failed"
+QR_STATUS = {1: QR_WAITING, 2: QR_SCANNED, 3: QR_FAILED, 4: QR_FAILED, 5: QR_EXPIRED}
+
+CARD_HISTORY_COMMANDS = {"8", "43", "8108", "8109", "8111"}  # Message and thread history reads.
+CARD_HISTORY_VERSION = "7.20.0"
+SIGNED_OUT_RECHECK = 2  # seconds before asking Feishu again whether a session is really gone
+HISTORY_FIELDS = ("id", "chat_id", "sender", "text", "preview", "sender_name", "owner", "at", "view",
+                  "thread_id", "root_id")  # a history.recent entry
+DM_LOOKUPS_A_SYNC = 10  # direct chats whose people one read-state answer may look up
+NAME_TTL = 3600
+# A group Meego (飞书项目) opened for one story or issue: its description is the
+# item's link, and its name ends in a tag Feishu cuts off when the name is long.
+MEEGO_LINK = re.compile(r"https?://(?:meego|project)\.[\w.-]+/[\w.-]+/(story|issue)/detail/\d+\S*")
+MEEGO_NAME = {"story": "[需求同步群]", "issue": "[缺陷同步群]"}
+CREDENTIAL_FIELDS = ("cookies", "saved_at", "device_id", "app_key", "user_id", "csrf_token", "web_app_id")
+
+
+class Expired(Exception):
+    """Feishu signed this session out: scan again."""
+
+
+class Unreachable(OSError):
+    """Feishu could not be reached (a timeout, no connection, a server error): try again, the sign-in stands."""
+
+
+def network_failure(msg):
+    """Upstream tells a network failure from a signed-out session only in its message."""
+    return "网络" in msg
+
+
+def short_reason(msg):
+    """Upstream's message without its advice to import cookies again, which a network failure doesn't need."""
+    first = (msg or "").strip().splitlines()[0] if (msg or "").strip() else ""
+    return first.replace("凭证已过期或无效: ", "").replace("(先检查网络,不一定是凭证问题)", "")
+
+
+def gateway_post(url, *, headers, **kwargs):
+    import requests
+
+    # Older command versions receive the upgrade placeholder instead of Card JSON 2.0.
+    if headers["x-command"] in CARD_HISTORY_COMMANDS:
+        headers = {**headers, "x-command-version": CARD_HISTORY_VERSION}
+    return requests.post(url, headers=headers, **kwargs)
+
+
+def load_upstream(root, data_dir, region):
+    """LarkAgentX's modules, without its package __init__ (which pulls in its agent and database)."""
+    os.environ["LARKX_HOME"] = data_dir
+    os.environ["LARKX_REGION"] = region
+    pkg = types.ModuleType("larkx")
+    pkg.__path__ = [os.path.join(root, "larkx")]
+    sys.modules["larkx"] = pkg
+    mod = importlib.import_module
+    client = mod("larkx.client")
+    # Replace only the pinned client's HTTP transport, keeping its request and protobuf handling.
+    client.requests = types.SimpleNamespace(post=gateway_post)
+    return types.SimpleNamespace(
+        auth=mod("larkx.auth"), client=client, region=mod("larkx.region"), media=mod("larkx.media"),
+        builders=mod("larkx.proto.builders"), decoders=mod("larkx.proto.decoders"), ids=mod("larkx.proto.ids"),
+        P=mod("larkx.proto.proto_pb2"), L=mod("larkx.proto.lark_all_pb2"), gateway=mod("larkx.proto.gateway"))
+
+
+def chat_tags(info):
+    """What a group is besides a group, for Collie's 收件箱 rules: meego-story, meego-issue."""
+    link = MEEGO_LINK.fullmatch((info.get("description") or "").strip())
+    name = info.get("name") or ""
+    return ["meego-" + kind for kind, tag in MEEGO_NAME.items() if link and link.group(1) == kind or tag in name]
+
+
+def make_auth(U, region, saved, on_save):
+    """A LarkAuth whose credentials come from and go to the host."""
+
+    class Auth(U.auth.LarkAuth):
+        def load(self):
+            d = saved or {}
+            if not d.get("cookies"):
+                return False
+            self.region = U.region.get_region(d.get("region") or region)
+            for k in CREDENTIAL_FIELDS:
+                setattr(self, k, d.get(k, {} if k == "cookies" else 0 if k == "saved_at" else ""))
+            return True
+
+        def save(self):
+            on_save(dump(self))
+
+    return Auth(path=Path(os.devnull))
+
+
+def dump(auth):
+    """What is kept of a sign-in."""
+    d = {k: getattr(auth, k) for k in CREDENTIAL_FIELDS}
+    d["region"] = auth.region.name
+    return d
+
+
+class _Names:
+    """Looked-up names, kept an hour."""
+
+    def __init__(self):
+        self._m = {}
+        self._mu = threading.Lock()
+
+    def get(self, key, look):
+        with self._mu:
+            hit = self._m.get(key)
+        if hit and time.time() - hit[1] < NAME_TTL:
+            return hit[0]
+        try:
+            name = look() or ""
+        except Exception as e:
+            log.warning("name of %s: %s", key, e)
+            name = ""
+        self.put(key, name)
+        return name
+
+    def put(self, key, value):
+        with self._mu:
+            self._m[key] = (value, time.time())
+            if len(self._m) > RECENT_MOST:
+                old = time.time() - NAME_TTL
+                self._m = {k: v for k, v in self._m.items() if v[1] > old}
+
+    def peek(self, key):
+        """What is kept for key, still fresh; None when nothing is."""
+        with self._mu:
+            hit = self._m.get(key)
+        return hit[0] if hit and time.time() - hit[1] < NAME_TTL else None
+
+
+class Feishu(FeishuConversations, FeishuSending):
+    def __init__(self, U, region, on_save):
+        self.U = U
+        self.region = region
+        self.on_save = on_save
+        self._link_previews = None
+        self.self_chat = ""
+        self.qr = None
+        self.qr_status = QR_WAITING
+        self.recent = collections.OrderedDict()  # message id -> (topic root id, text)
+        self.doc_feed = doc_feed.DocFeed(self)
+        self.own_cids = collections.OrderedDict()  # what this adapter sent: its echo is not news
+        self._mu = threading.Lock()
+        self._emoji_lock = threading.Lock()
+        self._set_client(None)
+        self._pushes = PushStream(U, self._mu, lambda: self.client, self._deliver, self._deliver_doc_comments,
+                                  self.signed_out, on_calendar_change=lambda: self.history.invalidate_calendars(),
+                                  on_read_change=lambda pairs: self.history.changed_receipts(pairs))
+        self._react_pool = ThreadPoolExecutor(max_workers=2)  # reactions never wait behind a push
+        self.trigger = ""  # Collie's trigger word (channel.settings): your own request is marked at once
+        self.working_reaction = ""  # empty keeps WORKING_REACTION
+        self.other_trigger_enabled = False
+        self.other_trigger = ""
+        self.defer_group = False
+        self.self_mention = True  # @自己唤起: @-mentioning yourself is a request
+        self.ignored = False  # 来源策略 ignores this extension: nothing gets marked
+        self.group_topics = True  # 群话题各开对话: each group topic is a conversation of its own
+        self.marked = collections.OrderedDict()  # message ids already marked as being worked on
+        self.msg_chat = collections.OrderedDict()  # message id -> its chat, for the unread @ list
+        self._primary_cal = None  # cached primary calendar id
+
+    # Signing in.
+
+    def _set_client(self, client, account=""):
+        with self._mu:
+            if self._link_previews is not None:
+                self._link_previews.close()
+            self.client = client
+            self.me = account
+            self.names = _Names()
+            self._emojis = None  # (expires, {emoji_key: (label, url)})
+            self._link_previews = LinkPreviews(self, client)
+            self.history = history.History(self, self._link_previews)
+            self.native_inbox = lark_inbox.Inbox(self)
+
+    def restore(self, saved):
+        """Signs in with kept credentials; the account's name. Raises Expired, or OSError for the network."""
+        auth = make_auth(self.U, self.region, saved, self.on_save)
+        try:
+            client = self.U.client.LarkClient(auth)  # checks the session first
+        except self.U.auth.AuthExpired as e:
+            if not network_failure(str(e)) and self.signed_out(auth):
+                raise Expired(str(e))
+            raise Unreachable(short_reason(str(e)))
+        self._set_client(client, str(auth.user_id))
+        try:
+            self.self_chat = str(self.client.create_chat(self.me) or "")
+        except Exception as e:
+            log.warning("own chat: %s", e)
+        return self.user_name(self.me, self.self_chat) or self.me
+
+    def signed_out(self, auth=None):
+        """Feishu says, asked a second time a moment later, that the session is gone. A failure to reach it is no."""
+        auth = auth or (self.client.auth if self.client else None)
+        if auth is None:
+            return False
+        time.sleep(SIGNED_OUT_RECHECK)
+        ok, msg = auth.validate()
+        return not ok and not network_failure(msg)
+
+    def login_begin(self):
+        self.qr = self.U.auth.QrLogin(self.U.region.get_region(self.region))
+        self.qr_status = QR_WAITING
+        return self.qr.qr_content
+
+    def login_poll(self):
+        """One poll of the QR code: QR_WAITING, QR_SCANNED, QR_DONE, QR_EXPIRED or QR_FAILED."""
+        def seen(status, step):
+            self.qr_status = QR_STATUS.get(status, self.qr_status)
+
+        ok, _ = self.qr.wait(timeout=1, interval=1, on_status=seen)
+        return QR_DONE if ok else self.qr_status
+
+    def login_finish(self):
+        """The account's name; its credentials have gone to on_save."""
+        auth = make_auth(self.U, self.region, None, self.on_save)
+        self.qr.finish(auth)  # validates and saves
+        self.qr = None
+        return self.restore(dump(auth))
+
+    def logout(self):
+        self.stop()
+        self._set_client(None)
+        self.self_chat, self._emojis, self._primary_cal = "", None, None
+
+    # Receiving.
+
+    def listen(self, on_message, on_link, stop):
+        self._pushes.listen(on_message, on_link, stop)
+
+    def stop(self):
+        self._pushes.stop()
+
+    def _deliver_doc_comments(self, payload, on_message):
+        self.doc_feed.push(payload, on_message)
+
+    def _deliver(self, msg, on_message, got=None):
+        try:
+            self._quick(msg, got)
+        except Exception as e:
+            log.warning("marking %s: %s", msg.get("msg_id"), e)
+        try:
+            m = self.normalize(msg)
+        except Exception as e:
+            log.warning("message %s: %s", msg.get("msg_id"), e)
+            return
+        if m is not None:
+            on_message(m)
+
+    def normalize(self, msg):
+        """An upstream push message as the host's channel.receive message, or None."""
+        mid, chat, sender = str(msg.get("msg_id") or ""), str(msg.get("chat_id") or ""), str(msg.get("from_id") or "")
+        mtype = msg.get("msg_type")
+        if not mid or not chat:
+            return None
+        with self._mu:
+            inbox = self.history
+        inbox.invalidate(chat)
+        if mtype == MSG_SYSTEM:
+            return None  # system notices appear in history without increasing the unread count
+        with self._mu:
+            if msg.get("cid") and msg["cid"] in self.own_cids:
+                return None
+            seen_before = mid in self.recent
+        p2p = msg.get("chat_type") == CHAT_P2P
+        info = self.chat_info(chat)
+        topic_mode = not p2p and self.U.decoders.is_thread_chat(info)
+        root = message_view.topic_root(self.U.L.entities.Message, mid, lark_inbox.raw_id(msg.get("root_id")),
+                                       msg.get("thread_message_type"), topic_mode=topic_mode)
+        out = {"id": mid, "chat_id": chat, "sender": sender, "owner": bool(self.me) and sender == self.me}
+        if root:
+            out["root_id"] = root
+            out["thread_id"] = lark_inbox.raw_id(msg.get("thread_id")) or root
+        created, updated = int(msg.get("create_time") or 0), int(msg.get("update_time") or 0)
+        if seen_before or (mtype == message_view.CARD and created and updated > created):
+            out["updated"] = True
+        data = msg.get("content_data") or {}
+        view, preview = self.describe_message(msg)
+        if view:
+            out["view"] = view
+            if view.get("kind") == "calendar":
+                actions.enrich_calendars(self, [(msg, out)])
+        if preview:
+            out["preview"] = preview
+        if mtype in (richtext.MSG_POST, MSG_TEXT):
+            text, mention, mentions = self._written_details(sender, data)
+            if mentions:
+                out["mentions"] = mentions
+            if not p2p and self.me:
+                users = richtext.at_users(self.U.L, data.get("richText"), complete=True)
+                if users is not None:
+                    out["other_mention"] = bool(users - {self.me})
+                directed = self.other_trigger_enabled and any(m.get("target") == "self" for m in mentions)
+                if (sender != self.me and sender and not out.get("updated")
+                        and not out.get("other_mention", True) and (directed or is_request(text, self.trigger or "/ai"))):
+                    key = "sender_type:" + sender
+                    if self.names.peek(key) is None:
+                        self.cache_chat_profiles(chat, [sender])
+                    if (sender_type := self.names.peek(key)) is not None:
+                        out["human_sender"] = sender_type == CHATTER_USER
+            if mention:
+                out["mention"] = True
+                # A self @-mention is also an @me event, so Collie-side
+                # "only @me" rules match it when the switch is on.
+                out["at_me"] = True
+            elif sender != self.me and self._at_me(data):
+                out["at_me"] = True
+        elif mtype in (MSG_IMAGE, MSG_FILE):
+            text = ""
+            blob = self._download(msg)
+            if blob:
+                out["images" if mtype == MSG_IMAGE else "files"] = [blob]
+            elif data:
+                out["unsupported"] = ["图片（没能下载）" if mtype == MSG_IMAGE else "文件 %s（没能下载）" % data.get("name", "")]
+        else:
+            text = preview
+        out["text"] = text
+        with self._mu:
+            quoted = self.recent.get(str(msg.get("parent_id") or ""))
+        if quoted:
+            out["quote"] = quoted[1]
+        if self.group_topics and not p2p:
+            # A group topic is a conversation of its own: the one it is in, or the one its answer opens under it.
+            out["thread"] = root or mid
+        if mtype in (richtext.MSG_POST, MSG_TEXT):
+            request_context.enrich(self, msg, out)
+        self._remember(mid, root, text, again=True)
+        out["sender_name"] = self.user_name(sender, chat)
+        if p2p:
+            peer = self.peer(chat, "" if out["owner"] else sender)
+            out["chat_kind"] = "self" if peer is None or chat == self.self_chat else "dm"
+            out["chat"] = self.dm_name(chat, peer, out["sender_name"] if not out["owner"] else "")
+            tags = self.dm_tags(chat)
+            if tags is not None:
+                out["chat_tags"] = tags
+            pic = self.dm_picture(chat)
+        else:
+            out["chat_kind"] = "group"
+            out["chat"] = info.get("name") or ""
+            tags = chat_tags(info)
+            if tags:
+                out["chat_tags"] = tags
+            pic = self.group_picture(info)
+        if pic:
+            out["chat_avatar"] = pic
+        if "isRemind" in info:
+            out["muted"] = not info["isRemind"]  # 免打扰 is isRemind off
+        folded = self.folded(chat)
+        if folded is not None:
+            out["folded"] = folded
+        if at := history.message_at(msg):
+            out["at"] = at
+        link_msg = msg if mtype in (richtext.MSG_POST, MSG_TEXT) else None
+        if (msg.get("position") or 0) < 0:
+            entry = {k: out[k] for k in HISTORY_FIELDS if k in out}
+            inbox.saw_topic_reply(chat, link_msg, entry)
+        if link_msg is not None:
+            if out.get("view") is not None:
+                out["view"] = dict(out["view"])
+            inbox.previews.enrich([(link_msg, out)])
+            if inbox is not self.history:
+                return None
+        return out
+
+    def _remember(self, mid, root, text, again=False):
+        """Keeps a message's topic root and text; False when it was kept already (unless again)."""
+        with self._mu:
+            if mid in self.recent and not again:
+                return False
+            self.recent[mid] = (root, text)
+            while len(self.recent) > RECENT_MOST:
+                self.recent.popitem(last=False)
+            return True
+
+    def chats_now(self, chats):
+        """Chats as Feishu has them right now (not the hour-old ones names use), by id."""
+        out = {}
+        ids = [c for c in chats if str(c).isdigit()]
+        for i in range(0, len(ids), READ_BATCH):
+            r = lark_inbox.require_client(self).api("chats.PullChatsByIdsRequest", {"chatIds": ids[i:i + READ_BATCH]}) or {}
+            out.update(r.get("chats") or {})
+        return out
+
+    def unread(self, chats, known=None):
+        """Each chat's unread count in Feishu, and whether an unread message there @-mentions you or
+        everyone; chats it doesn't know are left out. When the @ list can't be read, at_me isn't said."""
+        try:
+            at = self.at_chats()
+        except Exception as e:
+            log.warning("unread @ messages: %s", e)
+            at = None
+        out, looked = {}, 0
+        sample = history.read_sample()
+        for k, v in (self.chats_now(chats) if known is None else known).items():
+            out[k] = {"unread": unread_of(v)}
+            stream = "t" if v.get("chatMode") == CHAT_TOPICS else "m"
+            if boundary := history.read_boundary(v, stream, self.me):
+                out[k]["boundary"] = {**boundary, **sample}
+            if at is not None:
+                out[k]["at_me"] = k in at
+            if v.get("type") == CHAT_P2P:
+                # A direct chat's name and picture are the other person's: a call each, so a few an answer.
+                if k != self.self_chat and self.names.peek("chatters:" + k) is None:
+                    if looked >= DM_LOOKUPS_A_SYNC:
+                        continue
+                    looked += 1
+                peer = self.peer(k)
+                if peer is None or peer[0]:
+                    out[k]["name"] = self.dm_name(k, peer)
+                tags = self.dm_tags(k)
+                if tags is not None:
+                    out[k]["tags"] = tags
+                pic = self.dm_picture(k)
+            else:
+                if v.get("name"):
+                    out[k]["name"] = v["name"]
+                pic = self.group_picture(v)
+            if pic:
+                out[k]["avatar"] = pic
+        return out
+
+    def personal_account(self):
+        client = self.client
+        return self._personal_account(client)
+
+    def _personal_account(self, client):
+        user = client.auth.user_id if client is not None else ""
+        return f"{self.region}:{user}" if user else ""
+
+    def verify_bot_dm(self, account, chat, code):
+        if not (account and self.personal_account() == account and chat.isdigit() and code):
+            return False
+        if self.chat_info(chat).get("type") != CHAT_P2P or chat == self.self_chat:
+            return False
+        people = self.chatters(chat)
+        peers = [entry for uid, entry in people.items() if uid != self.me]
+        if len(peers) != 1 or not peers[0][2]:
+            return False
+        self.history.invalidate(chat)
+        self.native_inbox.invalidate(chat)
+        rows = self.inbox_recent(chat).get("messages", [])
+        return self.personal_account() == account and any(
+            row.get("chat_id") == chat and row.get("owner") is True
+            and row.get("sender") == self.me and row.get("text") == code for row in rows)
+
+    def post_bot_dm_text(self, account, chat, text):
+        client = self.client
+        if not (account and self._personal_account(client) == account and chat.isdigit() and text):
+            raise NotSent("飞书本人账号或私聊已变更")
+        U = self.U
+        packet = U.builders.build_send_message_packet(text, chat, U.ids.generate_long_request_id())
+        req = U.P.PutMessageRequest()
+        req.ParseFromString(packet.payload)
+        self._record_own_cid(req.cid)
+        return self._put(packet, client=client)

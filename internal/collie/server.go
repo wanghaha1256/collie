@@ -1,105 +1,134 @@
 package collie
 
 import (
-	"context"
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
-	"mime"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Server struct {
-	seen  seenPanes // panes you have opened here since they finished
-	herdr *Herdr
-	token string
-	home  string
-	web   fs.FS
-	sup   *Super
-	auths *Auth // hub only: paired devices and computers
-	node  bool  // serving the node API inside a tunnel (no auth, no super)
+	seen          seenPanes // panes you have opened here since they finished
+	herdr         *Herdr
+	token         string
+	home          string
+	web           fs.FS
+	webBuildCache webBuildCache
+	sup           *Super
+	ext           *extHost // hub only: extensions and their conversations
+	auths         *Auth    // hub only: paired devices and computers
+	node          bool     // serving the node API inside a tunnel (no auth, no super)
 
 	port       int      // hub only: listening port, for addresses
 	publicURLs []string // hub only: addresses given with -url, shown first
 
-	startMu sync.Mutex
-	started map[string]time.Time // pane → when Collie started an agent there
-}
+	agy             agyBindings // Antigravity transcripts inferred for the local panes
+	dialogs         dialogSubmissions
+	headless        headlessManager // exited CLI sessions running a native headless turn
+	sessionLaunches sessionLaunchLocks
 
-func (s *Server) markStarted(pane string) {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	if s.started == nil {
-		s.started = map[string]time.Time{}
-	}
-	s.started[pane] = time.Now()
-}
+	leaderObservers leaderNodeProgress
+	contextLaunches sync.Map // local pane id → cached contextLaunch
+	effortSwitches  sync.Map // pane ids with a Claude effort switch in progress
+	diagnosticRuns  sync.Map // machine ID → active self-check
 
-func (s *Server) startedAt(pane string) (time.Time, bool) {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	t, ok := s.started[pane]
-	return t, ok
-}
+	diskScanRuns    sync.Map    // machine ID → active hub request
+	diskScanRunning atomic.Bool // this machine's filesystem walker
 
-// Agent kinds Collie offers in its launcher, mapped to herdr's --kind values.
-// resumeArgs open an agent on an earlier conversation of its own.
-func resumeArgs(agent, session string) []string {
-	if session == "" {
-		return nil
-	}
-	switch agent {
-	case "claude":
-		return []string{"--resume", session}
-	case "codex":
-		return []string{"resume", session}
-	case "agy":
-		return []string{"--conversation", session}
-	}
-	return nil
-}
+	deliveryGitHubCache deliveryGitHubCache
+	taskProjectScan     sync.Mutex
+	worktreeMu          sync.Mutex
 
-var kinds = map[string]string{
-	"claude":      "claude",
-	"codex":       "codex",
-	"antigravity": "agy",
-	"agy":         "agy",
-}
+	models              modelCache
+	aliases             aliasBook   // hub only: launcher aliases each computer has
+	sysmon              *sysMonitor // this computer's load and tokens; nil in tests
+	metrics             *metricsHub // hub only: persisted metrics.db collector; nil in tests
+	usage               *usageHub   // hub only: persisted token usage collector in metrics.db; nil in tests
+	wakes               paneWake    // streams to nudge when input reaches a pane
+	screens             screenMetaCache
+	resizer             paneResizer  // temporary PTY resizes for narrow screen-mode viewers
+	direct              directTokens // node only: tokens for a browser on this computer
+	previews            previewStore
+	readerFiles         readerCache
+	directories         directoryStore
+	marks               sessionMarks
+	lifecycleVersion    atomic.Uint64
+	activityLogsVersion atomic.Uint64
+	tasksVersion        atomic.Uint64
+	tasksDigestMu       sync.Mutex
+	tasksDigestVer      uint64
+	tasksDigestAt       time.Time
+	tasksDigestVal      string
+	nativeInventory     nativeArchiveInventory
+	nativeIndex         nativeArchiveIndex
+	archiveChangeMu     sync.Mutex // hub archive changes during deletion
+	archiveNodeMu       sync.Mutex // on-disk archive changes on this computer
+	archivePlans        archivePlanStore
+	archiveEndingsMu    sync.Mutex
+	archiveEndings      map[string]time.Time
 
-var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	signupAvatars signupAvatarStore
+
+	wbDomain string  // hub only: modules kept by the hub open at <proxy host>.<wbDomain> (-wb-domain)
+	wbGate   *wbGate // hub only: the way into those modules
+
+	subUsageMu  sync.Mutex
+	subUsage    *subUsageCollector // per-machine local subscription usage collector
+	subUsageAgg *subUsageHub       // hub only: multi-machine subscription usage aggregator
+}
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", s.static())
+	s.publicPageRoutes(mux)
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	api("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
 			setTokenCookie(w, r, c.Value)
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 	api("GET /api/events", s.streamState)
+	api("POST "+previewMintPath, s.mintPreview)
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
+	mux.Handle("GET /api/file", s.auth(s.routed(s.routeFile)))
 	s.superRoutes(mux)
 	s.mobileRoutes(mux)
+	s.extRoutes(mux)
+	s.wbRoutes(mux)
+	s.kbRoutes(mux)
+	s.pushRoutes(mux)
 	s.hubRoutes(mux)
-	return securityHeaders(cors(mux))
+	h := securityHeaders(compress(cors(mux)))
+	preview := securityHeaders(compress(http.HandlerFunc(s.servePreview)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A module's own host is its site, through the hub: none of Collie's routes.
+		if host, ok := s.wbProxyHost(r); ok && s.wbGate != nil {
+			s.serveWBProxy(w, r, host)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, previewPrefix) {
+			preview.ServeHTTP(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // machineRoutes are the endpoints about one machine's panes. The hub serves
@@ -107,40 +136,93 @@ func (s *Server) Routes() http.Handler {
 // serves them for itself inside the tunnel.
 func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) http.Handler) {
 	mux.Handle("GET /api/state", wrap(s.getState))
+	mux.Handle("GET /api/ext-local", wrap(s.localExts))
 	mux.Handle("GET /api/dirs", wrap(s.listDirs))
-	mux.Handle("GET /api/file", wrap(s.readFile))
+	mux.Handle("GET "+fsCompletePath, wrap(s.fsComplete))
+	mux.Handle("GET "+fileDirectoryPath, wrap(s.listFileDirectory))
 	mux.Handle("POST /api/agents", wrap(s.launchAgent))
-	mux.Handle("POST /api/agents/{target}/prompt", wrap(s.promptAgent))
+	mux.Handle("POST "+nodeLaunchAgentPath, wrap(s.launchAgent))
+	mux.Handle("POST /api/agents/{target}/prompt", s.wrapLeaderInput(wrap, s.promptAgent))
 	mux.Handle("GET /api/panes/{id}/stream", wrap(s.streamPane))
-	mux.Handle("GET /api/panes/{id}/chat", wrap(s.streamChat))
+	mux.Handle(paneChatRoute, wrap(s.streamChat))
 	mux.Handle("GET /api/panes/{id}/earlier", wrap(s.paneEarlier))
-	mux.Handle("GET /api/panes/{id}/last", wrap(s.lastMessage))
-	mux.Handle("GET /api/panes/{id}/ask", wrap(s.paneAsk))
-	mux.Handle("POST /api/panes/{id}/text", wrap(s.sendText))
-	mux.Handle("POST /api/panes/{id}/keys", wrap(s.sendKeys))
+	mux.Handle(paneLastRoute, wrap(s.lastMessage))
+	mux.Handle("GET /api/panes/{id}/logged", wrap(s.paneLogged))
+	mux.Handle(paneAskRoute, wrap(s.paneAsk))
+	mux.Handle(paneSubmitRoute, s.wrapLeaderInput(wrap, s.submitPane))
+	mux.Handle("POST /api/panes/{id}/text", s.wrapLeaderInput(wrap, s.sendText))
+	mux.Handle("POST /api/panes/{id}/keys", s.wrapLeaderInput(wrap, s.sendKeys))
 	mux.Handle("GET /api/mobile/panes/{id}/snapshot", wrap(s.mobilePaneSnapshot))
-	mux.Handle("POST /api/mobile/panes/{id}/answer", wrap(s.mobilePaneAnswer))
+	mux.Handle("POST /api/mobile/panes/{id}/answer", s.wrapLeaderInput(wrap, s.mobilePaneAnswer))
+	mux.Handle("POST /api/panes/{id}/resize", wrap(s.resizePane))
+	mux.Handle("POST /api/panes/{id}/model", wrap(s.switchModel))
+	mux.Handle("POST /api/panes/{id}/close", wrap(s.closePane))
 	mux.Handle("POST /api/workspaces/{id}/close", wrap(s.closeWorkspace))
 	mux.Handle("POST /api/uploads", wrap(s.upload))
 	mux.Handle("GET /api/titles", wrap(s.getTitles))
 	mux.Handle("GET /api/models", wrap(s.listModels))
+	mux.Handle("GET /api/commands", wrap(s.listCommands))
+	mux.Handle("GET /api/aliases", wrap(s.getAliases))
+	mux.Handle("GET /api/sysmon", wrap(s.getSysmon))
+	mux.Handle("GET "+tokenBucketsPath, wrap(s.getTokenBuckets))
+	mux.Handle("GET /api/sub-usage", wrap(s.getSubUsage))
+	mux.Handle("GET /api/sub-usage/inventory", wrap(s.getSubUsageInventory))
+	mux.Handle("GET /api/sub-usage/probe", wrap(s.getSubUsageProbe))
 	mux.Handle("POST /api/trust", wrap(s.trustFolder))
+	mux.Handle("GET /api/router/files", wrap(s.getRouterFiles))
+	mux.Handle("POST /api/router/files", wrap(s.putRouterFiles))
+	mux.Handle("GET /api/context", wrap(s.getContextUsage))
 	mux.Handle("POST /api/update", wrap(s.selfUpdate))
 	mux.Handle("GET /api/transcript", wrap(s.getTranscript))
 	mux.Handle("POST /api/seen", wrap(s.seenPane))
 	mux.Handle("GET /api/external", wrap(s.listExternal))
 	mux.Handle("GET /api/external/{id}/chat", wrap(s.streamExternal))
+	mux.Handle("GET /api/external/{id}/snapshot", wrap(s.mobileExternalSnapshot))
 	mux.Handle("GET /api/external/{id}/earlier", wrap(s.externalEarlier))
 	mux.Handle("POST /api/external/{id}/takeover", wrap(s.takeOverExternal))
+	mux.Handle("POST /api/handover/external/{id}/stop", wrap(s.handoverExternalStop))
 	mux.Handle("POST /api/external/{id}/send", wrap(s.sendExternal))
+	mux.Handle("POST /api/external/{id}/stop", wrap(s.stopExternal))
 	mux.Handle("POST /api/codex/interrupt", wrap(s.interruptCodex))
 	mux.Handle("POST /api/external/{id}/reveal", wrap(s.revealExternal))
+	mux.Handle("POST /api/sessions/{id}/rename", wrap(s.renameSession))
+	mux.Handle(sessionArchiveRoute, wrap(s.archiveSession))
+	mux.Handle(sessionUnarchiveRoute, wrap(s.unarchiveSession))
+	mux.Handle("POST /api/sessions/{id}/pin", wrap(s.pinSession))
 }
 
 // NodeRoutes is what a node serves to its hub through the tunnel.
 func (s *Server) NodeRoutes() http.Handler {
 	mux := http.NewServeMux()
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
+	mux.Handle("GET /api/file", compress(http.HandlerFunc(s.routeFile)))
+	mux.HandleFunc("POST /api/direct/token", s.mintDirect)
+	mux.HandleFunc("POST "+workerDirPath, s.nodeEnsureWorkerDir)
+	mux.HandleFunc("POST "+nodeWorktreeCreatePath, s.nodeWorktreeCreate)
+	mux.HandleFunc("POST "+nodeWorktreeReclaimPath, s.nodeWorktreeReclaim)
+	mux.HandleFunc("POST "+nodeWorktreeScanPath, s.nodeWorktreeScan)
+	mux.HandleFunc("POST "+nodeWorktreeResolveRepoPath, s.nodeWorktreeResolveRepo)
+	mux.HandleFunc("POST "+nodeTaskDeliveryPath, s.nodeTaskDelivery)
+	mux.HandleFunc("POST "+nodeTaskProjectsPath, s.nodeTaskProjects)
+	mux.HandleFunc("POST "+nodeTaskDeliveryDiffPath, s.nodeTaskDeliveryDiff)
+	mux.HandleFunc("POST "+nodePreviewPath, s.nodeMintPreview)
+	mux.Handle("GET "+nodePreviewPath+"/{ticket}", compress(http.HandlerFunc(s.nodePreviewBytes)))
+	mux.HandleFunc("POST /api/panes/{id}/decide", s.paneDecide)
+	mux.HandleFunc("GET /api/watch", s.watchLists)
+	mux.HandleFunc("GET "+nodeListsPath, s.nodeLists)
+	mux.HandleFunc("GET "+nodeCodexSessionsPath, s.nodeCodexSessions)
+	mux.HandleFunc("GET "+nativeArchivePath, s.nodeNativeArchives)
+	mux.HandleFunc("POST "+autoArchiveCheckPath, s.nodeSessionAutoArchiveCheck)
+	mux.HandleFunc("POST "+nodeArchiveSizePath, s.nodeArchiveSize)
+	mux.HandleFunc("POST "+nodeArchiveDeletePath, s.nodeArchiveDelete)
+	mux.HandleFunc("POST "+nodeDiagnosticsPath, s.nodeDiagnostics)
+	mux.HandleFunc("POST "+leaderProgressRoute+"{pane}", s.nodeLeaderProgress)
+	mux.HandleFunc("GET "+nodeResourcesPath, s.nodeResources)
+	mux.HandleFunc("POST "+nodeOOMAdjPath, s.nodeOOMAdj)
+	mux.HandleFunc("GET "+nodeSessionLivePath, s.nodeSessionLive)
+	mux.Handle("POST "+nodeDiskScanPath, compress(http.HandlerFunc(s.nodeDiskScan)))
+	smallModelHTTP := &smallModelHost{httpClient: &http.Client{}}
+	mux.HandleFunc("POST "+smallModelNodeHTTPPath, smallModelHTTP.serveNodeHTTP)
 	return mux
 }
 
@@ -159,7 +241,8 @@ func (s *Server) authed(r *http.Request) bool {
 	if d == nil {
 		return false
 	}
-	return d.Kind == "browser" || strings.HasPrefix(r.URL.Path, "/api/super/")
+	return d.Kind == "browser" || strings.HasPrefix(r.URL.Path, "/api/super/") ||
+		r.Pattern == extActionsLegacy || r.Pattern == extDoLegacy
 }
 
 func (s *Server) auth(h http.Handler) http.Handler {
@@ -176,25 +259,8 @@ func (s *Server) auth(h http.Handler) http.Handler {
 	})
 }
 
-var webBuildOnce struct {
-	sync.Once
-	v string
-}
-
-// webBuild fingerprints the web app's files.
-func (s *Server) webBuild() string {
-	webBuildOnce.Do(func() {
-		h := sha256.New()
-		for _, p := range []string{"index.html", "app.js", "app.css"} {
-			b, _ := fs.ReadFile(s.web, p)
-			h.Write(b)
-		}
-		webBuildOnce.v = hex.EncodeToString(h.Sum(nil)[:6])
-	})
-	return webBuildOnce.v
-}
-
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var body struct{ Token string }
 	json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
 	a, b := sha256.Sum256([]byte(strings.TrimSpace(body.Token))), sha256.Sum256([]byte(s.token))
@@ -204,42 +270,33 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setTokenCookie(w, r, s.token)
+	if !s.node {
+		s.wbAskNonce(w, r, true)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !cookieAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if device := s.readerDevice(r); device != "" {
+		s.readerFiles.discard(device, "")
+	}
+	w.Header().Set("Clear-Site-Data", `"cache"`)
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: "", Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0), Secure: r.TLS != nil,
 	})
+	if _, err := r.Cookie(wbActionCookie); err == nil {
+		s.setWBActionCookie(w, r, "", -1)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// ---------------------------------------------------------------- state
-
-type AgentView struct {
-	PaneID         string     `json:"pane_id"`
-	WorkspaceID    string     `json:"workspace_id"`
-	WorkspaceLabel string     `json:"workspace_label"`
-	Name           string     `json:"name"`
-	Kind           string     `json:"kind"`
-	Status         string     `json:"status"`
-	Cwd            string     `json:"cwd"`
-	Title          string     `json:"title"`
-	Topic          string     `json:"topic,omitempty"`   // the session's own title
-	Session        string     `json:"session,omitempty"` // id to resume it by
-	IsAgent        bool       `json:"is_agent"`
-	Machine        string     `json:"machine"`
-	Run            *[2]string `json:"run,omitempty"` // model, effort Collie started it with
-}
-
-type PaneState struct {
-	OK       bool        `json:"ok"`
-	Error    string      `json:"error,omitempty"`
-	Agents   []AgentView `json:"agents"`
-	Shells   []AgentView `json:"shells"`
-	Machines []Machine   `json:"machines"`
-}
+// ---------------------------------------------------------------- helpers
 
 func deref(p *string) string {
 	if p == nil {
@@ -247,493 +304,6 @@ func deref(p *string) string {
 	}
 	return *p
 }
-
-func (s *Server) state(ctx context.Context) PaneState {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	machines := s.herdr.Machines()
-	ws, err := s.herdr.Workspaces(ctx)
-	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
-	}
-	panes, err := s.herdr.Panes(ctx)
-	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
-	}
-	agents, _ := s.herdr.Agents(ctx)
-
-	labels := map[string]string{}
-	order := map[string]int{}
-	for _, w := range ws {
-		labels[w.ID] = w.Label
-		order[w.ID] = w.Number
-	}
-	names := map[string]string{}
-	for _, a := range agents {
-		names[a.PaneID] = deref(a.Name)
-	}
-
-	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
-	topics := map[string]map[string]paneSession{"": s.titlesFor("", ctx)}
-	for _, m := range machines {
-		if !m.Local && m.Online {
-			topics[m.ID] = s.titlesFor(m.ID, ctx)
-		}
-	}
-	for _, p := range panes {
-		cwd := deref(p.ForegroundCwd)
-		if cwd == "" {
-			cwd = deref(p.Cwd)
-		}
-		v := AgentView{
-			PaneID: p.ID, WorkspaceID: p.WorkspaceID, WorkspaceLabel: labels[p.WorkspaceID],
-			Kind: deref(p.Agent), Status: p.AgentStatus, Cwd: cwd, Title: deref(p.Title),
-			Name: names[p.ID], IsAgent: p.Agent != nil,
-		}
-		var local string
-		local, v.Machine = split(p.ID)
-		if v.IsAgent {
-			ps := topics[v.Machine][local]
-			v.Topic, v.Session = ps.Title, ps.Session
-			if r, ok := s.herdr.Run(p.ID); ok {
-				v.Run = r // started from here
-			} else {
-				v.Run = ps.Run // started by that machine's own node
-			}
-		}
-		if v.Name == "" {
-			v.Name = v.WorkspaceLabel
-		}
-		if v.IsAgent {
-			v.Status = s.seen.status(p.ID, v.Status)
-		}
-		if v.IsAgent && s.waiting(p.ID, v.Status) {
-			v.Status = "waiting"
-		}
-		if v.IsAgent {
-			st.Agents = append(st.Agents, v)
-		} else {
-			v.Status = "shell"
-			st.Shells = append(st.Shells, v)
-		}
-	}
-	less := func(list []AgentView) func(i, j int) bool {
-		return func(i, j int) bool {
-			if list[i].Machine != list[j].Machine {
-				return list[i].Machine < list[j].Machine
-			}
-			if order[list[i].WorkspaceID] != order[list[j].WorkspaceID] {
-				return order[list[i].WorkspaceID] < order[list[j].WorkspaceID]
-			}
-			return list[i].PaneID < list[j].PaneID
-		}
-	}
-	alive := map[string]bool{}
-	for _, p := range panes { // shells too: an agent may not show as one yet
-		alive[p.ID] = true
-	}
-	online := map[string]bool{"": true}
-	for _, m := range machines {
-		online[m.ID] = m.Local || m.Online
-	}
-	s.herdr.pruneRuns(alive, func(m string) bool { return online[m] })
-	sort.SliceStable(st.Agents, less(st.Agents))
-	sort.SliceStable(st.Shells, less(st.Shells))
-	return st
-}
-
-func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.state(r.Context()))
-}
-
-// streamState pushes the herdr session state and the super-agent view over one
-// SSE connection. Browsers allow ~6 HTTP/1.1 connections per origin, so every
-// stream a tab opens counts.
-func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
-	sse, ok := newSSE(w)
-	if !ok {
-		return
-	}
-	var ch chan struct{}
-	if s.sup != nil {
-		c, done := s.sup.subscribe()
-		defer done()
-		ch = c
-	}
-	var lastState, lastSuper string
-	tick := time.NewTicker(1 * time.Second)
-	defer tick.Stop()
-	beat := time.NewTicker(15 * time.Second)
-	defer beat.Stop()
-	for {
-		// Collie's chat first: it is quick, and a message just sent should
-		// show before the slower look across every computer's sessions.
-		if s.sup != nil {
-			b, _ := json.Marshal(s.superState(r.Context()))
-			if string(b) != lastSuper {
-				lastSuper = string(b)
-				if sse.send("super", b) != nil {
-					return
-				}
-			}
-		}
-		b, _ := json.Marshal(s.state(r.Context()))
-		if string(b) != lastState {
-			lastState = string(b)
-			if sse.send("state", b) != nil {
-				return
-			}
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-beat.C:
-			sse.comment()
-		case <-ch:
-		case <-tick.C:
-		}
-	}
-}
-
-// streamPane mirrors one pane over SSE.
-//
-//	mode=screen: recent output with ANSI styling, for a scrollable terminal render.
-//	mode=log:    recent output with soft wraps joined, for reading on narrow screens.
-const screenLines = 500
-
-func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	mode := r.URL.Query().Get("mode")
-	sse, ok := newSSE(w)
-	if !ok {
-		return
-	}
-	interval := 200 * time.Millisecond
-	if mode == "log" {
-		interval = 700 * time.Millisecond
-	}
-	var lastText string
-	var lastSize Rect
-	var sizeAt time.Time
-	beat := time.Now()
-	for {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		var (
-			res ReadResult
-			err error
-		)
-		if mode == "log" {
-			res, err = s.herdr.Read(ctx, id, "recent_unwrapped", "text", 600)
-		} else {
-			if time.Since(sizeAt) > 2*time.Second {
-				if sz, e := s.herdr.PaneSize(ctx, id); e == nil {
-					lastSize = sz
-				}
-				sizeAt = time.Now()
-			}
-			res, err = s.herdr.Read(ctx, id, "recent", "ansi", screenLines)
-		}
-		cancel()
-		if err != nil {
-			var he *HerdrError
-			if errors.As(err, &he) && strings.Contains(he.Code, "not_found") {
-				b, _ := json.Marshal(map[string]any{"error": he.Message})
-				sse.send("gone", b)
-				return
-			}
-		} else {
-			text := res.Text
-			if mode != "log" {
-				text = trimScreenBlankTail(text)
-			}
-			if text != lastText {
-				lastText = text
-				b, _ := json.Marshal(map[string]any{
-					"text": text, "revision": res.Revision, "truncated": res.Truncated,
-					"cols": lastSize.Width, "rows": lastSize.Height,
-				})
-				if sse.send("frame", b) != nil {
-					return
-				}
-				beat = time.Now()
-			}
-		}
-		if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(interval):
-		}
-	}
-}
-
-// trimScreenBlankTail drops unpainted blank rows at the bottom of an ANSI
-// snapshot while keeping internal blank rows and background-styled bars.
-func trimScreenBlankTail(s string) string {
-	for len(s) > 0 {
-		i := strings.LastIndexByte(s, '\n')
-		line := s[i+1:]
-		if !isUnpaintedBlankRow(line) {
-			break
-		}
-		if i < 0 {
-			return ""
-		}
-		if i > 0 && s[i-1] == '\r' {
-			i--
-		}
-		s = s[:i]
-	}
-	return s
-}
-
-func isUnpaintedBlankRow(line string) bool {
-	rest := strings.ReplaceAll(line, "\x1b[0m", "")
-	rest = strings.ReplaceAll(rest, "\x1b[m", "")
-	for i := 0; i < len(rest); i++ {
-		if rest[i] != ' ' && rest[i] != '\r' {
-			return false
-		}
-	}
-	return true
-}
-
-// ---------------------------------------------------------------- actions
-
-func (s *Server) sendText(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text  string `json:"text"`
-		Enter bool   `json:"enter"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	id := r.PathValue("id")
-	ctx := r.Context()
-	if body.Text != "" {
-		if err := s.herdr.Call(ctx, "pane.send_text", map[string]any{"pane_id": id, "text": body.Text}, nil); err != nil {
-			fail(w, err)
-			return
-		}
-	}
-	if body.Enter {
-		if err := s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"enter"}}, nil); err != nil {
-			fail(w, err)
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) sendKeys(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Keys []string `json:"keys"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if len(body.Keys) == 0 || len(body.Keys) > 64 {
-		writeJSON(w, 400, map[string]any{"error": "keys required"})
-		return
-	}
-	if err := s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": r.PathValue("id"), "keys": body.Keys}, nil); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) promptAgent(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text string `json:"text"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if strings.TrimSpace(body.Text) == "" {
-		writeJSON(w, 400, map[string]any{"error": "empty prompt"})
-		return
-	}
-	if err := s.herdr.Prompt(r.Context(), r.PathValue("target"), body.Text); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// launchAgent opens a fresh herdr workspace in cwd and starts an agent in its
-// shell pane, optionally handing it a first task.
-func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Kind   string   `json:"kind"`
-		Name   string   `json:"name"`
-		Cwd    string   `json:"cwd"`
-		Prompt string   `json:"prompt"`
-		Label  string   `json:"label"`
-		Args   []string `json:"args"`
-		Model  string   `json:"model"`  // "" = the agent's own default
-		Effort string   `json:"effort"` // likewise
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
-		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
-		return
-	}
-	if body.Kind == "shell" {
-		s.openShell(w, r, body.Cwd, body.Label)
-		return
-	}
-	kind, ok := kinds[body.Kind]
-	if !ok {
-		writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
-		return
-	}
-	if body.Name == "" {
-		body.Name = s.freeName(r.Context(), body.Kind)
-	}
-	if !nameRe.MatchString(body.Name) || (body.Name == routerName && !s.node) {
-		writeJSON(w, 400, map[string]any{"error": "name must be lowercase letters, digits, - or _ (max 32), starting with a letter; 'collie' is reserved"})
-		return
-	}
-	cwd := s.expand(body.Cwd)
-	if !isDir(cwd) {
-		writeJSON(w, 400, map[string]any{"error": "directory not found: " + cwd})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-	label := body.Label
-	if label == "" {
-		label = body.Name
-	}
-	args := append(modelArgs(body.Kind, body.Model, body.Effort), body.Args...)
-	paneID, wsID, err := s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
-	if paneID != "" {
-		s.herdr.RememberRun(paneID, body.Model, body.Effort)
-	}
-	if err != nil {
-		var he *HerdrError
-		if errors.As(err, &he) && he.Code == "agent_not_ready" {
-			writeJSON(w, 202, map[string]any{"pane_id": paneID, "workspace_id": wsID, "warning": "agent 启动时停在了一个对话框上，请在页面里处理"})
-			return
-		}
-		writeJSON(w, 502, map[string]any{"error": err.Error(), "pane_id": paneID, "workspace_id": wsID})
-		return
-	}
-	if p := strings.TrimSpace(body.Prompt); p != "" {
-		// A fresh agent takes a few seconds before it takes input.
-		var err error
-		for wait := time.Now().Add(20 * time.Second); ; {
-			err = s.herdr.Prompt(ctx, paneID, p)
-			var he *HerdrError
-			if err == nil || !errors.As(err, &he) || (he.Code != "agent_not_ready" && he.Code != "agent_not_found") || time.Now().After(wait) || ctx.Err() != nil {
-				break
-			}
-			time.Sleep(1500 * time.Millisecond)
-		}
-		if err != nil {
-			writeJSON(w, 202, map[string]any{"pane_id": paneID, "workspace_id": wsID, "warning": "已启动，但第一个任务发送失败：" + err.Error()})
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"pane_id": paneID, "workspace_id": wsID})
-}
-
-// openShell opens a plain terminal: a herdr workspace in cwd, no agent.
-func (s *Server) openShell(w http.ResponseWriter, r *http.Request, dir, label string) {
-	cwd := s.expand(dir)
-	if !isDir(cwd) {
-		writeJSON(w, 400, map[string]any{"error": "directory not found: " + cwd})
-		return
-	}
-	if label == "" {
-		label = filepath.Base(cwd)
-		if cwd == s.home {
-			label = "~"
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	wsID, paneID, err := s.herdr.CreateWorkspace(ctx, "", cwd, label)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"pane_id": paneID, "workspace_id": wsID})
-}
-
-// startAgent creates a workspace in cwd and starts a herdr agent in its pane.
-// An "agent_not_ready" error means the agent is up but sitting on a dialog.
-func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
-	if err := s.agentMissing(machine, herdrKind); err != nil {
-		return "", "", err
-	}
-	s.trustForStart(ctx, machine, herdrKind, cwd, args)
-	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
-	if err != nil {
-		return "", "", err
-	}
-	// A brand-new shell needs a moment to reach its prompt; retry until herdr
-	// accepts the pane or we run out of patience.
-	params := map[string]any{"name": name, "kind": herdrKind, "pane_id": paneID, "timeout_ms": 60000}
-	if len(args) > 0 {
-		params["args"] = args
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err = s.herdr.Call(ctx, "agent.start", params, nil)
-		var he *HerdrError
-		if err == nil || !errors.As(err, &he) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
-			strings.Contains(he.Code, "name") {
-			break
-		}
-		time.Sleep(600 * time.Millisecond)
-	}
-	var he *HerdrError
-	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
-		s.markStarted(paneID)
-		s.herdr.Remember(paneID, name)
-	}
-	return paneID, wsID, err
-}
-
-func (s *Server) closeWorkspace(w http.ResponseWriter, r *http.Request) {
-	if err := s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": r.PathValue("id")}, nil); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// listDirs powers the directory picker in the launcher.
-func (s *Server) listDirs(w http.ResponseWriter, r *http.Request) {
-	dir := s.expand(r.URL.Query().Get("path"))
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
-		return
-	}
-	out := []string{}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		if e.IsDir() || (e.Type()&os.ModeSymlink != 0 && isDir(filepath.Join(dir, e.Name()))) {
-			out = append(out, e.Name())
-		}
-		if len(out) >= 300 {
-			break
-		}
-	}
-	writeJSON(w, 200, map[string]any{"path": dir, "display": s.tilde(dir), "parent": filepath.Dir(dir), "dirs": out})
-}
-
-// ---------------------------------------------------------------- helpers
 
 func (s *Server) expand(p string) string { return expandIn(s.home, p) }
 
@@ -752,57 +322,20 @@ func expandIn(home, p string) string {
 	return path.Clean(p)
 }
 
-func (s *Server) tilde(p string) string {
-	if p == s.home {
+func (s *Server) tilde(p string) string { return tildeIn(s.home, p) }
+
+// tildeIn writes a path under home as "~" or "~/x"; others stay as they are.
+func tildeIn(home, p string) string {
+	if p == home {
 		return "~"
 	}
-	if strings.HasPrefix(p, s.home+"/") {
-		return "~" + p[len(s.home):]
+	if strings.HasPrefix(p, home+"/") {
+		return "~" + p[len(home):]
 	}
 	return p
 }
 
 func isDir(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() }
-
-func init() {
-	_ = mime.AddExtensionType(".woff2", "font/woff2")
-}
-
-func (s *Server) static() http.Handler {
-	files := http.FileServerFS(s.web)
-	// Embedded files have no modification time, so browsers would guess how
-	// long to keep them and run an old app.js after an upgrade. Tag each file
-	// by its content and have the browser revalidate every time.
-	var etags sync.Map
-	etag := func(p string) string {
-		if v, ok := etags.Load(p); ok {
-			return v.(string)
-		}
-		b, err := fs.ReadFile(s.web, p)
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(b)
-		tag := `"` + hex.EncodeToString(sum[:8]) + `"`
-		etags.Store(p, tag)
-		return tag
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := strings.TrimPrefix(r.URL.Path, "/")
-		if p == "" {
-			p = "index.html"
-		}
-		if tag := etag(p); tag != "" {
-			w.Header().Set("ETag", tag)
-			w.Header().Set("Cache-Control", "no-cache")
-			if r.Header.Get("If-None-Match") == tag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-		}
-		files.ServeHTTP(w, r)
-	})
-}
 
 // crossSite reports a request made by a page from another origin: another
 // hub's web app showing this hub's sessions.
@@ -826,9 +359,9 @@ func cors(h http.Handler) http.Handler {
 			hd := w.Header()
 			hd.Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
 			hd.Add("Vary", "Origin")
-			hd.Set("Access-Control-Expose-Headers", "X-Collie-Web, X-File-Kind, X-File-Size, X-File-Path, Content-Disposition")
+			hd.Set("Access-Control-Expose-Headers", "X-Collie-Web, X-File-Kind, X-File-Size, X-File-Path, X-File-Thumb, X-File-Version, X-File-Cached, Content-Disposition")
 			if r.Method == http.MethodOptions {
-				hd.Set("Access-Control-Allow-Methods", "GET, POST")
+				hd.Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
 				hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 				hd.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
@@ -856,6 +389,14 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
+// notFound reports herdr saying the target does not exist. For a pane read
+// that means the pane is closed; any other failure (a timeout, a node that is
+// reconnecting) is on the way there and worth another try.
+func notFound(err error) bool {
+	var he *HerdrError
+	return errors.As(err, &he) && strings.Contains(he.Code, "not_found")
+}
+
 func fail(w http.ResponseWriter, err error) {
 	code := 502
 	var he *HerdrError
@@ -876,12 +417,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 type sseWriter struct {
 	w http.ResponseWriter
-	f http.Flusher
+	f *http.ResponseController
 }
 
 func newSSE(w http.ResponseWriter) (*sseWriter, bool) {
-	f, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", 500)
 		return nil, false
 	}
@@ -890,16 +430,56 @@ func newSSE(w http.ResponseWriter) (*sseWriter, bool) {
 	h.Set("Cache-Control", "no-cache")
 	h.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
-	f.Flush()
-	return &sseWriter{w, f}, true
+	controller := http.NewResponseController(w)
+	if err := controller.Flush(); err != nil {
+		return nil, false
+	}
+	return &sseWriter{w, controller}, true
 }
 
 func (s *sseWriter) send(event string, data []byte) error {
 	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
 		return err
 	}
-	s.f.Flush()
-	return nil
+	return s.f.Flush()
 }
 
-func (s *sseWriter) comment() { fmt.Fprint(s.w, ": ping\n\n"); s.f.Flush() }
+func (s *sseWriter) replayProgress(p transcriptProgress) {
+	data, err := json.Marshal(p)
+	if err == nil {
+		err = s.send("replay-progress", data)
+	}
+	if err != nil {
+		log.Printf("collie: send replay progress: %v", err)
+	}
+}
+
+func (s *sseWriter) sendChangedJSON(event string, value any, last *[]byte) (bool, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		// An encoding failure is an empty frame after previously valid data.
+		data = nil
+	}
+	if bytes.Equal(data, *last) {
+		return false, nil
+	}
+	if err := s.send(event, data); err != nil {
+		return false, err
+	}
+	*last = data
+	return true, nil
+}
+
+func (s *sseWriter) comment() error {
+	if _, err := fmt.Fprint(s.w, ": ping\n\n"); err != nil {
+		return err
+	}
+	return s.f.Flush()
+}
+
+// ping sends a named, JS-observable heartbeat. SSE comment frames never reach
+// EventSource listeners, so liveness probes that need to distinguish an idle
+// but healthy stream from a dead socket rely on this event instead.
+func (s *sseWriter) ping() error {
+	return s.send("ping", nil)
+}

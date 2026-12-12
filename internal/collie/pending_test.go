@@ -23,13 +23,14 @@ func newPendingTestEnv(t *testing.T) (*Super, *sql.DB, func(method, path string,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	st, err := loadState(db, dir)
+	st, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := &Server{token: "test-tok", home: dir, web: fstest.MapFS{}}
 	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
 	srv.sup = sp
+	t.Cleanup(func() { sp.routerFilesWG.Wait() })
 	mux := http.NewServeMux()
 	srv.superRoutes(mux)
 
@@ -68,7 +69,7 @@ func pendingIDs(t *testing.T, call func(string, string, any) *httptest.ResponseR
 	return ids
 }
 
-func TestPendingScopeAndFourResolutionRules(t *testing.T) {
+func TestPendingScopeAndExplicitResolution(t *testing.T) {
 	sp, _, call := newPendingTestEnv(t)
 
 	// 0 items initially; plain Collie replies and other threads never count.
@@ -81,7 +82,7 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 		t.Fatalf("non-option or non-main pending = %v, want empty", got)
 	}
 
-	// Rule ① / ②: tapping an option button or quoting (re == e.ID) resolves it,
+	// Tapping an option or quoting with an exact match resolves it,
 	// even if another Collie message arrived in between.
 	e1, _ := sp.Reply(mainThread, "发布说明写好了，要直接开 PR 吗？", "", []string{"直接开 PR", "先不用"})
 	sp.Reply(mainThread, "顺便报个进度：分页测试跑完一半了。", "", nil)
@@ -95,62 +96,65 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 		t.Fatalf("pending after option/quote reply = %v, want empty", got)
 	}
 
-	// Rule ③a: a plain user message right after the option message resolves it,
-	// even when worker/system event lines sit between them.
-	e2, _ := sp.Reply(mainThread, "要重跑全量算子还是复用打分表？", "", []string{"复用打分表", "重跑算子"})
-	sp.mu.Lock()
-	sp.addEntryLocked("event", mainThread, "df-check 完成了一轮", "df-check", "done")
-	sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:1", "info")
-	sp.mu.Unlock()
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e2.ID}) {
-		t.Fatalf("pending after events = %v, want [%s]", got, e2.ID)
+	eB, _ := sp.Reply(mainThread, "任务 B：日志清理做完了", "", nil)
+	eA, _ := sp.Reply(mainThread, "任务 A：要升级依赖吗？", "", []string{"升级", "先等等"})
+	assertA := func() {
+		t.Helper()
+		if got := pendingIDs(t, call); !slices.Equal(got, []string{eA.ID}) {
+			t.Fatalf("task A pending = %v, want [%s]", got, eA.ID)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if d := sp.decisionLocked(eA.ID); d.Status != decisionOpen || d.Answer != nil {
+			t.Fatalf("task A decision = %+v, want open", d)
+		}
 	}
-	if rec := call("POST", "/api/super/say", map[string]any{"text": "直接复用现有表就行，别重跑"}); rec.Code != 200 {
+	rec := call("POST", "/api/super/say", map[string]any{"text": "任务 B 的日志再保留一周"})
+	if rec.Code != 200 {
 		t.Fatalf("say status = %d", rec.Code)
 	}
-	if got := pendingIDs(t, call); len(got) != 0 {
-		t.Fatalf("pending after direct plain reply = %v, want empty", got)
-	}
+	assertA()
 
-	// Rule ③b: if another Collie reply arrives before the user speaks, a plain
-	// unquoted user message does NOT guess/resolve the earlier option message.
-	otherCollie, _ := sp.Reply(mainThread, "另一件事：日志清理做完了", "", nil)
-	e3, _ := sp.Reply(mainThread, "旧归档目录要一并删掉吗？", "", []string{"保留归档", "直接删掉"})
-	// Quoting a DIFFERENT Collie message right after e3 also must not resolve e3.
-	if rec := call("POST", "/api/super/say", map[string]any{"text": "日志那块收到", "re": otherCollie.ID}); rec.Code != 200 {
-		t.Fatalf("say quoting other = %d", rec.Code)
+	var said struct{ Trigger string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &said); err != nil {
+		t.Fatal(err)
 	}
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID}) {
-		t.Fatalf("pending after quoting another entry = %v, want [%s]", got, e3.ID)
+	sp.mu.Lock()
+	b := sp.st.trigger(said.Trigger)
+	if !sp.beginDeliveryLocked(routerName, "router:p1", []*Trigger{b}, false) {
+		sp.mu.Unlock()
+		t.Fatal("could not start delivery of the unquoted message")
 	}
-	// Now Collie speaks again before the human answers e3.
-	sp.Reply(mainThread, "收到，另外回归测试也全绿了。", "", nil)
-	if rec := call("POST", "/api/super/say", map[string]any{"text": "太好了，辛苦"}); rec.Code != 200 {
-		t.Fatalf("plain say after intervening collie = %d", rec.Code)
-	}
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID}) {
-		t.Fatalf("e3 should stay pending when Collie spoke in between, got %v", got)
-	}
+	sp.finishDeliveryLocked(routerName, []*Trigger{b}, false, "")
+	sp.mu.Unlock()
+	assertA()
 
-	// Two consecutive option messages in the same turn: an unquoted reply only
-	// resolves the latest one (right above the user's message), keeping earlier ones safe.
-	e4, _ := sp.Reply(mainThread, "问题 A：要不要升级依赖？", "", []string{"升", "不升"})
-	e5, _ := sp.Reply(mainThread, "问题 B：要不要顺手发版？", "", []string{"发版", "先不发"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID, e5.ID}) {
-		t.Fatalf("pending before plain reply to consecutive = %v", got)
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "日志那块收到", "re": eB.ID}); rec.Code != 200 {
+		t.Fatalf("say quoting task B = %d", rec.Code)
 	}
-	call("POST", "/api/super/say", map[string]any{"text": "先不发"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID}) {
-		t.Fatalf("plain reply should resolve e5 only, got %v", got)
-	}
+	assertA()
 
-	// Quoting e3 many turns later resolves e3 (Rule ②).
-	call("POST", "/api/super/say", map[string]any{"text": "保留归档", "re": e3.ID})
+	e4, _ := sp.Reply(mainThread, "另一件事：要不要发版？", "", []string{"发版", "先不发"})
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "依赖下周再升", "re": eA.ID}); rec.Code != 200 {
+		t.Fatalf("say quoting task A = %d", rec.Code)
+	}
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{eA.ID, e4.ID}) {
+		t.Fatalf("follow-up should leave both options pending, got %v", got)
+	}
+	if d := decisionOf(t, sp, "id="+eA.ID); d.Status != decisionOpen || d.Answer != nil {
+		t.Fatalf("follow-up settled decision: %+v", d)
+	}
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "  先等等  ", "re": eA.ID}); rec.Code != 200 {
+		t.Fatalf("say matching task A = %d: %s", rec.Code, rec.Body)
+	}
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{e4.ID}) {
-		t.Fatalf("quoting e3 later should leave only e4, got %v", got)
+		t.Fatalf("matching reply should leave only %s, got %v", e4.ID, got)
+	}
+	if d := decisionOf(t, sp, "id="+eA.ID); d.Status != decisionDone || d.Answer == nil || d.Answer.Choice != "先等等" {
+		t.Fatalf("expected the matching reply as the answer: %+v", d)
 	}
 
-	// Rule ④: dismissing e4 via POST /api/super/dismiss resolves it and is idempotent.
+	// Dismissing e4 via POST /api/super/dismiss resolves it and is idempotent.
 	if rec := call("POST", "/api/super/dismiss", map[string]any{"id": ""}); rec.Code != 400 {
 		t.Fatalf("empty dismiss status = %d, want 400", rec.Code)
 	}
@@ -172,7 +176,7 @@ func TestPendingDismissPersistenceAgeAndTrimmedQuote(t *testing.T) {
 	}
 	defer db.Close()
 
-	st, err := loadState(db, dir)
+	st, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +210,7 @@ func TestPendingDismissPersistenceAgeAndTrimmedQuote(t *testing.T) {
 
 	// Reload from SQLite (simulating hub restart) without an extra periodic tick:
 	// Dismiss flushes immediately, so eDismiss stays dismissed after restart.
-	reloaded, err := loadState(db, dir)
+	reloaded, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +226,7 @@ func TestPendingDismissPersistenceAgeAndTrimmedQuote(t *testing.T) {
 		t.Fatalf("summary = %q, want %q", snap.Pending[0].Summary, wantSum)
 	}
 
-	// Verify collieQuoteLocked still resolves quotes for an older entry trimmed
+	// Verify sayQuoteLocked still resolves quotes for an older entry trimmed
 	// from in-memory st.Entries (e.g. after scrolling back via /api/super/earlier).
 	oldTarget, _ := sp2.Reply(mainThread, "很早以前的一条待确认消息", "", []string{"确认"})
 	for i := 0; i < 610; i++ {
@@ -238,13 +242,13 @@ func TestPendingDismissPersistenceAgeAndTrimmedQuote(t *testing.T) {
 			inMem = true
 		}
 	}
-	q := sp2.collieQuoteLocked(oldTarget.ID)
+	q := sp2.sayQuoteLocked(oldTarget.ID)
 	sp2.mu.Unlock()
 	if inMem {
 		t.Fatal("expected oldTarget to be trimmed from in-memory st.Entries")
 	}
 	if q == nil || q.Entry != oldTarget.ID || !strings.Contains(q.Text, "很早以前") {
-		t.Fatalf("collieQuoteLocked fallback from SQLite failed: %+v", q)
+		t.Fatalf("sayQuoteLocked fallback from SQLite failed: %+v", q)
 	}
 }
 
@@ -297,7 +301,8 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 		t.Fatalf("quoting cQuote should resolve it, got %v", got)
 	}
 
-	// Rule ③a: direct unquoted user reply (even with worker event in between) resolves --check.
+	// A plain message right after a --check is often
+	// about something else, so the --check waits for 已看 or a quote.
 	cDirect, _ := sp.Reply(mainThread, "这个开放式问题想听你的想法：下周重点先排哪块？", "", nil, true)
 	sp.mu.Lock()
 	sp.addEntryLocked("event", mainThread, "worker-a 完成了一轮", "worker-a", "done")
@@ -306,15 +311,17 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 		t.Fatalf("cDirect pending = %v, want [%s]", got, cDirect.ID)
 	}
 	call("POST", "/api/super/say", map[string]any{"text": "先做稳定性专项"})
-	if got := pendingIDs(t, call); len(got) != 0 {
-		t.Fatalf("direct reply should resolve cDirect, got %v", got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{cDirect.ID}) {
+		t.Fatalf("a plain message must not settle a --check, got %v", got)
 	}
+	sp.Dismiss(cDirect.ID)
 
-	// Persistence across SQLite saveState/loadState and /api/super/earlier, plus 7-day cutoff.
+	// Persistence across SQLite saveState/loadState and /api/super/earlier,
+	// plus the 7-day cutoff, which is for --opt only.
 	sp.mu.Lock()
 	sp.st.Entries = append(sp.st.Entries, &Entry{
 		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
-		Text: "八天前的陈年 --check", At: time.Now().Add(-8 * 24 * time.Hour), Check: true,
+		Text: "八天前的陈年 --opt", At: time.Now().Add(-8 * 24 * time.Hour), Options: []string{"要", "不要"},
 	})
 	sp.changed()
 	sp.mu.Unlock()
@@ -325,7 +332,7 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 	sp.Dismiss(cIgnore.ID)
 	sp.flush()
 
-	reloaded, err := loadState(db, sp.dir)
+	reloaded, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +478,7 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 	}
 	sp.flush()
 
-	reloaded, err := loadState(db, sp.dir)
+	reloaded, err := loadState(db)
 	if err != nil {
 		t.Fatal(err)
 	}

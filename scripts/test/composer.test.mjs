@@ -1,0 +1,506 @@
+import { readAppSource } from "./app-source.cjs";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const shareStorage = readFileSync(new URL("../../web/share-storage.js", import.meta.url), "utf8");
+const share = readFileSync(new URL("../../web/share.js", import.meta.url), "utf8");
+const draftKey = (form, pane, machine) => JSON.stringify([form, pane, machine]);
+
+const app = readAppSource();
+function section(start, end) {
+  const first = app.indexOf(start);
+  const last = app.indexOf(end, first);
+  assert.ok(first >= 0 && last > first, start);
+  return app.slice(first, last);
+}
+const source = [
+  section("  const DRAFT_CHANGE =", "  // One column: phones,"),
+  section("  function offerReload()", "  // ───────────────────────────── other hubs"),
+  section("  function bindFiles(", "  const IMG_PATH = "),
+  section("  const draftStorage =", '  bindComposer($("#composer")'),
+  section('  document.addEventListener("click", (ev) => {\n    const b = ev.target.closest("[data-act=ask-reply]");', "  // How long a turn took"),
+].join("\n");
+
+test("message quotes keep the full code once and omit Markdown controls", () => {
+  const extract = vm.runInNewContext(section("  function extractMsgText(", "  function quoteInfoFor(") + "extractMsgText");
+  const parts = new Map([
+    ["[data-code-preview]", "first line"],
+    [".md-code-fold", "展开代码（20 行）"],
+    [".md-table-tools", "TSVMD"],
+    [".md-table-scroll-hint", "↔ 左右滑动"],
+    ["[data-code-full]", "first line\nlast line"],
+    ["table", "a table cell"],
+  ]);
+  const original = {
+    cloneNode() {
+      return {
+        get textContent() { return [...parts.values()].join("\n"); },
+        querySelectorAll(selectors) {
+          return selectors.split(", ").filter((name) => parts.has(name)).map((name) => ({ remove: () => parts.delete(name) }));
+        },
+      };
+    },
+  };
+  assert.equal(extract(original), "first line\nlast line\na table cell");
+});
+
+function element() {
+  return {
+    value: "",
+    listeners: new Map(),
+    setAttribute() {},
+    addEventListener(type, callback) {
+      this.listeners.set(type, [...(this.listeners.get(type) || []), callback]);
+    },
+    emit(type, event = {}) {
+      for (const callback of this.listeners.get(type) || []) {
+        callback({ preventDefault() {}, currentTarget: this, ...event });
+      }
+    },
+  };
+}
+function defer() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const file = (name) => ({ name, type: "text/plain", size: 2 });
+const uploaded = (name) => ({ ok: true, json: async () => ({ path: "/uploads/" + name }) });
+
+function composer({
+  send = (_, ready) => ready, upload = async (_, { body }) => uploaded(body.name), records = new Map(), hubReady = null, readDraft = (records, key) => records.get(key), onEmpty = null,
+} = {}) {
+  const form = element(), input = element(), box = element(), picker = element(), attach = element();
+  form.id = "composer";
+  const document = {
+    ...element(),
+    createElement: () => ({ ...element(), contains: () => false }),
+    getElementById: () => null,
+    body: { append() {}, classList: { add() {} } },
+  };
+  let quoteUI;
+  const nodes = new Map([[".cbox", { prepend(el) { quoteUI = el; } }], [".files", box], ['input[type="file"]', picker], ["textarea", input], [".attach", attach]]);
+  form.querySelector = (selector) => nodes.get(selector);
+  form.append = () => {};
+  form.requestSubmit = () => form.emit("submit");
+  const configuredHub = { key: "other", url: "https://other.example", token: "test" };
+  const hubs = hubReady ? [] : [configuredHub];
+  let pane = "A", machine = "node-a", reloads = 0, menu;
+  const photo = defer(), windowEvents = element(), messages = [];
+  const context = vm.createContext({
+    form, input, document,
+    drawFeedback() {},
+    describeFeedback: () => null, feedbackContext: () => "",
+    send, console, onEmpty,
+    localShareStateReady: false,
+    store: { get() {}, set() {}, del() {} },
+    localStorage: {},
+    crypto,
+    addEventListener: windowEvents.addEventListener.bind(windowEvents),
+    hubsLoaded: hubReady?.then(() => { hubs.push(configuredHub); }) || Promise.resolve(),
+    hubSuffix: (id) => id?.includes("!") ? id.slice(id.lastIndexOf("!")) : "",
+    $: (selector) => nodes.get(selector),
+    $$: (selector) => selector === "textarea" ? [input] : selector === "form.composer" ? [form] : [],
+    esc: (text) => String(text),
+    fmtSize: String, RETRY_SVG: "", grow() {}, toast: (msg) => messages.push(msg),
+    navigator: { userAgent: "Desktop" },
+    window: {},
+    AbortController, URL, URLSearchParams,
+    touched: false, fleetUp: false,
+    location: { reload() { reloads++; } },
+    touchMQ: { matches: false, addEventListener() {} },
+    narrowMQ: { matches: false, addEventListener() {} },
+    openAttach: (_, actions) => { menu = actions; },
+    takePhoto: () => photo.promise,
+    shrinkImage: async (blob) => blob,
+    seedImage() {},
+    hubOf: (id) => hubs.find((hub) => id.includes("!" + hub.key)) || null,
+    untag: (value, hub) => value.replace("!" + hub.key, ""),
+    routeReq: (path, _, pinnedHub) => {
+      const hub = pinnedHub || hubs.find((candidate) => path.includes("!" + candidate.key));
+      return { url: hub ? hub.url + path.replace("!" + hub.key, "") : path, hub: hub || null };
+    },
+    fetch: upload,
+    machineOf: () => machine,
+    scope: () => pane,
+  });
+  for (const file of ["markdown", "rich-content", "html-selection", "file-quotes"]) {
+    vm.runInContext(readFileSync(new URL(`../../web/${file}.js`, import.meta.url), "utf8"), context);
+    Object.assign(context, context.window);
+  }
+  context.fileQuotes = context.window.collieFileQuotes;
+  vm.runInContext(shareStorage + share, context);
+  const disk = context.collieShareStorage;
+  disk.epoch = async () => 0;
+  disk.getDraft = async (key) => readDraft(records, key);
+  disk.writeDraft = async (key, _epoch, before, next, filesChanged) => {
+    const record = disk.patchDraft(records.get(key) || disk.emptyDraft(), before, next, filesChanged);
+    if (disk.hasDraft(record)) records.set(key, structuredClone(record));
+    else records.delete(key);
+    return record;
+  };
+  vm.runInContext(source + "\nbindComposer(form, input, send, machineOf, onEmpty, null, scope);", context);
+  form._selectDraft?.();
+  return {
+    input, box, form, quoteUI, messages,
+    loaded: form._selectDraft().loading,
+    change(key) { windowEvents.emit("storage", { key: "collie.compose-change", newValue: JSON.stringify({ key }) }); },
+    open(id, node) { pane = id; machine = node; return form._selectDraft().loading; },
+    add(f) { input.emit("paste", { clipboardData: { files: [f] } }); },
+    camera() { attach.emit("click"); menu.camera(); return photo; },
+    reply(text) {
+      const button = { dataset: { text }, closest: () => ({ querySelector: () => form }) };
+      document.emit("click", { target: { closest: () => button } });
+    },
+    offerReload() { context.offerReload(); return reloads; },
+  };
+}
+
+test("failed text, attachments and file quotes return only to the originating pane", async () => {
+  const result = defer();
+  const { input, box, form, open, add } = composer({ send: async (_, ready) => { await ready; await result.promise; } });
+  await flush();
+  const quote = { node: "node-a", machine: "node-a", path: "/project/report.md", a: 8, b: 8,
+    version: "3f9a1c2", at: "2026-11-29T04:41:00Z", text: "original", note: "check", id: "abc" };
+  input.value = "A draft";
+  form._selectDraft().quotes.push(quote);
+  add(file("A.txt"));
+  form.requestSubmit();
+  open("B", "node-b");
+  input.value = "B draft";
+  add(file("B.txt"));
+  result.reject(new Error("A failed"));
+  await flush();
+  assert.equal(input.value, "B draft");
+  assert.equal(form._selectDraft().quotes.length, 0);
+  assert.match(box.innerHTML, /B\.txt/);
+  assert.doesNotMatch(box.innerHTML, /A\.txt/);
+  open("A", "node-a");
+  assert.equal(input.value, "A draft");
+  assert.equal(form._selectDraft().quotes[0], quote);
+  assert.match(box.innerHTML, /A\.txt/);
+  assert.doesNotMatch(box.innerHTML, /B\.txt/);
+  open("B", "node-b");
+  assert.equal(input.value, "B draft");
+});
+
+test("an attachment retry goes to the originally selected computer", async () => {
+  const paths = [];
+  const { form, open, add } = composer({ upload: async (url, { body }) => {
+    paths.push(url);
+    if (paths.length === 1) throw new Error("temporary error");
+    return uploaded(body.name);
+  } });
+  open("A", "node-a!other");
+  add(file("attachment.txt"));
+  await flush();
+  form.requestSubmit();
+  open("B", "node-b");
+  await flush();
+  assert.equal(paths.length, 2);
+  assert.ok(paths.every((path) => new URL(path, "http://localhost").searchParams.get("machine") === "node-a"));
+  assert.ok(paths.every((path) => path.startsWith("https://other.example/")));
+});
+
+test("the send callback receives raw textarea text as its last arg, without the attachment envelope", async () => {
+  const sent = [];
+  const { input, form, add, loaded } = composer({
+    send: async (shown, ready, owner, hasFiles, hasPastes, raw) => {
+      sent.push({ shown, final: await ready, hasFiles, hasPastes, raw });
+    },
+  });
+  await loaded;
+  input.value = "帮我看下这个文件";
+  input.emit("input");
+  add(file("report.pdf"));
+  await flush();
+  form.requestSubmit();
+  await flush();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].raw, "帮我看下这个文件");
+  assert.equal(sent[0].hasFiles, true);
+  assert.match(sent[0].shown, /附件：\n\/uploads\/report\.pdf/);
+  assert.match(sent[0].final, /附件：\n\/uploads\/report\.pdf/);
+  assert.doesNotMatch(sent[0].raw, /附件/);
+});
+
+test("a delayed camera result belongs to the composer that opened it", async () => {
+  const paths = [];
+  const { box, open, camera } = composer({ upload: async (url, { body }) => { paths.push(url); return uploaded(body.name); } });
+  const photo = camera();
+  open("B", "node-b");
+  photo.resolve(file("photo.png"));
+  await flush();
+  assert.doesNotMatch(box.innerHTML, /photo\.png/);
+  assert.ok(paths[0].endsWith("&machine=node-a"));
+  open("A", "node-a");
+  assert.match(box.innerHTML, /photo\.png/);
+});
+
+test("an attachment-only draft in another pane prevents an automatic refresh", async () => {
+  const { add, open, offerReload } = composer();
+  add(file("draft.txt"));
+  open("B", "node-b");
+  assert.equal(offerReload(), 0);
+  await flush();
+});
+
+test("an end-of-turn reply sends only its label and keeps the current draft", async () => {
+  const sent = [];
+  const { input, box, add, reply } = composer({ send: async (_, ready) => { sent.push(await ready); } });
+  input.value = "message in progress";
+  add(file("draft.txt"));
+  reply("继续");
+  await flush();
+  assert.deepEqual(sent, ["继续"]);
+  assert.equal(input.value, "message in progress");
+  assert.match(box.innerHTML, /draft\.txt/);
+});
+
+test("attach menu stays open on sibling scroll and repositions across keyboard resize", () => {
+  class FakeElement {
+    constructor() {
+      this.listeners = new Map();
+      this.style = {};
+      this.hidden = false;
+      this.isConnected = true;
+      this.offsetParent = {};
+      this.offsetWidth = 168;
+      this.offsetHeight = 152;
+      this.attrs = {};
+      this.children = [];
+    }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    addEventListener(type, cb) { this.listeners.set(type, [...(this.listeners.get(type) || []), cb]); }
+    emit(type, ev = {}) { for (const cb of this.listeners.get(type) || []) cb({ preventDefault() {}, stopPropagation() {}, ...ev }); }
+    contains(node) { return node === this || this.children.some((c) => c.contains?.(node)); }
+    focus() {}
+  }
+  const attachSrc = section('  // The "+" menu of a message box.', "  // A photo from a computer's camera:");
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const vvListeners = new Map();
+  let pop;
+  const item = new FakeElement();
+  const btn = new FakeElement();
+  let rect = { left: 21, top: 450, bottom: 482 };
+  btn.getBoundingClientRect = () => rect;
+  const viewer = new FakeElement();
+  const ancestor = new FakeElement();
+  ancestor.children.push(btn);
+  const visualViewport = {
+    height: 500, offsetTop: 0, scale: 1,
+    addEventListener(t, cb) { vvListeners.set(t, [...(vvListeners.get(t) || []), cb]); },
+  };
+  const docEl = {
+    style: { setProperty() {} },
+    classList: { contains: () => false, toggle() {} },
+  };
+  const context = vm.createContext({
+    Element: FakeElement,
+    innerWidth: 390,
+    innerHeight: 500,
+    AT_BOTTOM_PX: 48,
+    window: { visualViewport },
+    navigator: {},
+    touchMQ: { matches: true, addEventListener() {} },
+    document: {
+      documentElement: docEl,
+      activeElement: null,
+      body: { append(el) { pop = el; } },
+      createElement() { return new FakeElement(); },
+      querySelectorAll: () => [],
+      addEventListener(t, cb) { docListeners.set(t, [...(docListeners.get(t) || []), cb]); },
+    },
+    addEventListener(t, cb) { winListeners.set(t, [...(winListeners.get(t) || []), cb]); },
+    $: (sel, root) => (root === pop ? item : null),
+    $$: () => [],
+    closePick() {},
+    closeCtx() {},
+    syncToastPos() {},
+  });
+  const setVHSrc = section("  function setVH()", "  setVH();");
+  vm.runInContext(attachSrc + "\n" + setVHSrc + "\nglobalThis.openAttach = openAttach;", context);
+
+  context.openAttach(btn, { camera() {}, photos() {}, files() {} });
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.top, "292px");
+
+  // Sibling message scroller auto-scrolling on blur must not close the menu.
+  for (const cb of docListeners.get("scroll") || []) cb({ target: viewer });
+  assert.equal(pop.hidden, false);
+
+  // Virtual keyboard dismissal resizes viewport and moves button down: menu stays open and tracks button.
+  context.innerHeight = 844;
+  visualViewport.height = 844;
+  rect = { left: 21, top: 790, bottom: 822 };
+  for (const cb of winListeners.get("resize") || []) cb({});
+  for (const cb of vvListeners.get("resize") || []) cb({});
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.top, "632px");
+
+  // Scrolling an ancestor that contains the button still closes the menu.
+  for (const cb of docListeners.get("scroll") || []) cb({ target: ancestor });
+  assert.equal(pop.hidden, true);
+});
+
+
+test("a fresh composer restores persisted files and text for the matching session", async () => {
+  const key = draftKey("composer", "B", "node-b");
+  const records = new Map([[key, { text: "draft B", files: [{ id: "old", file: file("prior.pdf"), name: "prior.pdf", size: 2, path: "/old/prior.pdf" }] }]]);
+  const { input, box, loaded, open } = composer({ records });
+  await loaded;
+  assert.equal(input.value, "");
+  await open("B", "node-b");
+  assert.equal(input.value, "draft B");
+  assert.match(box.innerHTML, /prior\.pdf/);
+  assert.doesNotMatch(box.innerHTML, /busy/);
+});
+
+test("undoing a share keeps the original attachment and later typing", async () => {
+  const { input, box, form, add } = composer();
+  input.value = "before";
+  input.emit("input");
+  add(file("prior.pdf"));
+  const { undo } = await form._appendShare("new link", [file("new.pdf")], "node-a");
+  assert.equal(input.value, "before\n\nnew link");
+  input.value += "\nafter";
+  input.emit("input");
+  assert.equal(await undo(), true);
+  await flush();
+  assert.equal(input.value, "before\nafter");
+  assert.match(box.innerHTML, /prior\.pdf/);
+  assert.doesNotMatch(box.innerHTML, /new\.pdf/);
+});
+
+test("tabs restore text and files together and apply a stale edit without discarding the share", async () => {
+  const records = new Map(), key = draftKey("composer", "A", "node-a");
+  const first = composer({ records }), second = composer({ records });
+  await Promise.all([first.loaded, second.loaded]);
+  first.input.value = "existing";
+  first.input.emit("input");
+  await flush();
+  second.change(key);
+  await flush();
+  const { saved } = await second.form._appendShare("shared link", [file("shared.pdf")], "node-a");
+  await saved;
+  first.input.value = "existing typing";
+  first.input.emit("input");
+  first.change(key);
+  await flush();
+  assert.match(first.input.value, /existing typing\n\nshared link/);
+  assert.match(first.box.innerHTML, /shared\.pdf/);
+  const third = composer({ records });
+  await third.loaded;
+  assert.equal(third.input.value, first.input.value);
+  assert.match(third.box.innerHTML, /shared\.pdf/);
+});
+
+test("undo on an edited text-only share reports no removal", async () => {
+  const { input, form, loaded } = composer();
+  await loaded;
+  const { saved, undo } = await form._appendShare("shared text", [], "node-a");
+  await saved;
+  input.value = "edited text";
+  input.emit("input");
+  assert.equal(await undo(), false);
+  assert.equal(input.value, "edited text");
+});
+
+test("a restored attachment waits for its hub and records the resulting path", async () => {
+  const hub = defer(), key = draftKey("composer", "remote", "!other");
+  const pendingFile = { id: "saved", stamp: "pending", file: file("saved.pdf"), name: "saved.pdf", size: 2 };
+  const records = new Map([[key, { text: "previous", files: [pendingFile] }]]);
+  const paths = [];
+  const { open, input } = composer({
+    records, hubReady: hub.promise,
+    upload: async (url, { body }) => { paths.push(url); return uploaded(body.name); },
+  });
+  await open("remote", "!other");
+  assert.equal(input.value, "previous");
+  assert.deepEqual(paths, []);
+  hub.resolve();
+  await flush();
+  assert.deepEqual(paths, ["https://other.example/api/uploads?name=saved.pdf"]);
+  assert.equal(records.get(key).files[0].path, "/uploads/saved.pdf");
+});
+
+test("submit waits for a fresh draft without sending changes the user hasn't seen", async () => {
+  const sent = [], refresh = defer();
+  let delayed = false, empty = 0;
+  const { form, input, loaded, change } = composer({
+    readDraft: () => delayed ? refresh.promise : null,
+    send: async (_, ready) => { sent.push(await ready); },
+    onEmpty: () => { empty++; },
+  });
+  await loaded;
+  delayed = true;
+  change(draftKey("composer", "A", "node-a"));
+  form.requestSubmit();
+  form.requestSubmit();
+  refresh.resolve({ text: "shared while waiting", files: [] });
+  await flush();
+  assert.deepEqual(sent, []);
+  assert.equal(empty, 0);
+  assert.equal(input.value, "shared while waiting");
+  form.requestSubmit();
+  await flush();
+  assert.deepEqual(sent, ["shared while waiting"]);
+});
+
+const sampleQuote = (id) => ({ id, path: "/fixture/report.md", node: "node-a", machine: "node-a", a: 2, b: 3,
+  version: "3f9a1c2", at: "2026-11-29T04:41:00Z", text: "Quoted selection", note: "" });
+
+test("quote-only drafts restore and synchronize notes, concurrent quotes, and removals", async () => {
+  const key = draftKey("composer", "A", "node-a"), records = new Map();
+  const first = composer({ records }), second = composer({ records });
+  await Promise.all([first.loaded, second.loaded]);
+  const a = first.form._selectDraft(), b = second.form._selectDraft();
+  a.quotes.push(sampleQuote("first"));
+  first.form._refreshQuotes(a);
+  await a.writing;
+  first.quoteUI.emit("input", { target: { dataset: { id: "first" }, value: "Preserve my note" } });
+  b.quotes.push(sampleQuote("second"));
+  second.form._refreshQuotes(b);
+  await Promise.all([a.writing, b.writing]);
+  first.change(key);
+  await flush();
+  assert.deepEqual(Array.from(a.quotes, (q) => [q.id, q.note]), [["first", "Preserve my note"], ["second", ""]]);
+
+  const restored = composer({ records });
+  await restored.loaded;
+  assert.match(restored.quoteUI.innerHTML, /Preserve my note/);
+  assert.equal(restored.form._draftInfo("A", "node-a").any, true);
+  restored.quoteUI.emit("click", { target: { closest: () => ({ dataset: { qRemove: "first" } }) } });
+  await restored.form._selectDraft().writing;
+  assert.deepEqual(Array.from(records.get(key).quotes, (q) => q.id), ["second"]);
+});
+
+test("a quote pushed in place during submit requires another confirmation", async () => {
+  const sent = [], refresh = defer();
+  let delayed = false;
+  const { form, input, loaded, change, messages } = composer({
+    readDraft: () => delayed ? refresh.promise : null,
+    send: async (_, ready) => { sent.push(await ready); },
+  });
+  await loaded;
+  input.value = "review";
+  input.emit("input");
+  await form._selectDraft().writing;
+  delayed = true;
+  change(draftKey("composer", "A", "node-a"));
+  form.requestSubmit();
+  const draft = form._selectDraft();
+  draft.quotes.push(sampleQuote("during-submit"));
+  form._refreshQuotes(draft);
+  refresh.resolve(null);
+  await flush();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(messages, ["草稿已更新，请确认后再发"]);
+  form.requestSubmit();
+  await flush();
+  assert.match(sent[0], /Quoted selection/);
+});

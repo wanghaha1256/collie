@@ -1,0 +1,476 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import { readAppSource } from "./app-source.cjs";
+
+const source = (file) => readFileSync(new URL("../../web/" + file, import.meta.url), "utf8");
+function loadDocs(globals) {
+  const context = vm.createContext({
+    setTimeout: (fn, delay) => setTimeout(fn, delay).unref(), clearTimeout, document: { addEventListener() {} }, ...globals,
+    window: Object.assign(globals.window, { addEventListener() {} }),
+  });
+  for (const file of ["inbox-emoji.js", "lark-doc-icons.js", "inbox-docs.js", "inbox-history.js"]) vm.runInContext(source(file), context);
+  return context;
+}
+
+test("document redraws release the previous scroll handler and mount the next card once", async () => {
+  const handlers = new Map();
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  let current, focused;
+  class Editor {
+    attributes = [{ name: "data-doc-input", value: "" }];
+    focus() { focused = this; }
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+  }
+  function card() {
+    const scroller = {
+      scrollTop: 0,
+      listeners: new Set(),
+      querySelector: () => ({}),
+      addEventListener(type, handler) { assert.equal(type, "scroll"); this.listeners.add(handler); },
+      removeEventListener(type, handler) { assert.equal(type, "scroll"); this.listeners.delete(handler); },
+    };
+    const editor = new Editor();
+    const context = { open: false, setAttribute() { this.open = true; } };
+    return {
+      scroller, editor, context,
+      dataset: { docCard: "doc:example" },
+      querySelector(selector) {
+        if (selector === ".doc-scroll") return scroller;
+        if (selector === '[data-doc-input=""]') return editor;
+        if (selector === ".doc-context" || (selector === ".doc-context[open]" && context.open)) return context;
+        if (selector === '[data-doc-mode][aria-pressed="true"]') {
+          return { focus: () => { this.focused = true; } };
+        }
+        return null;
+      },
+      replaceWith(next) { current = next; },
+      contains: (node) => node === editor,
+    };
+  }
+  const detail = {
+    conv: { id: "doc:example", name: "Notes" },
+    msgs: [{ id: "row", doc_notice: { id: "notice", unread: true, comment_id: "thread" } }],
+    doc: { url: "https://example.test/doc", result: { comments: [{ id: "thread", replies: [{ id: "reply", text: "Comment" }] }] } },
+  };
+  const document = {
+    get activeElement() { return focused; },
+    querySelector: () => current,
+    addEventListener: (type, handler) => handlers.set(type, handler),
+    createElement: () => ({
+      set innerHTML(html) {
+        const next = html ? card() : null;
+        this.content = {
+          firstElementChild: next,
+          querySelector: (selector) => selector === ".doc-card" ? next : null,
+        };
+      },
+    }),
+  };
+  loadDocs({
+    window, document, URL, CSS: { escape: String }, HTMLTextAreaElement: Editor,
+  });
+  const docs = window.collieInboxDocs, history = window.collieInboxHistory;
+  const root = {
+    querySelector: (selector) => selector === ".doc-card" ? current : null,
+    replaceChildren(next) { current = next.firstElementChild; },
+  };
+  history.patchList(root, docs.render(detail));
+  docs.bind();
+  const checkMounted = () => {
+    docs.mount(current);
+    assert.equal(current.scroller.listeners.size, 1);
+  };
+  checkMounted();
+  current.scroller.scrollTop = 24;
+  for (const listener of current.scroller.listeners) listener();
+  for (const mode of ["ai", "direct", "collie"]) {
+    const previous = current;
+    const button = { dataset: { docMode: mode }, closest: () => current };
+    await handlers.get("click")({ target: { closest: () => button } });
+    assert.notEqual(current, previous);
+    assert.equal(previous.scroller.listeners.size, 0);
+    assert.equal(current.scroller.scrollTop, 24);
+    assert.equal(current.focused, true);
+    checkMounted();
+  }
+  const beforePrefill = current;
+  assert.equal(docs.prefill(detail, "Draft"), true);
+  assert.equal(beforePrefill.scroller.listeners.size, 0);
+  checkMounted();
+  const beforePatch = current;
+  beforePatch.editor.focus();
+  beforePatch.editor.setSelectionRange(1, 3);
+  beforePatch.context.open = true;
+  history.patchDetail(root, docs.render(detail), true);
+  assert.equal(beforePatch.scroller.listeners.size, 0);
+  assert.equal(focused, current.editor);
+  assert.deepEqual([focused.selectionStart, focused.selectionEnd], [1, 3]);
+  assert.equal(current.context.open, true);
+  checkMounted();
+  const beforeClose = current;
+  history.patchDetail(root, "", false);
+  assert.equal(beforeClose.scroller.listeners.size, 0);
+});
+
+test("document discussions render safe links, reply counts and unavailable notices", () => {
+  const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const window = { collieMarkdown: { esc: escape }, collieIcons: { svg: () => "" } };
+  loadDocs({ window, URL, TypeError });
+  const render = window.collieInboxDocs.render;
+  const conv = { id: "doc:example-rich", name: "示例文档 <草稿>" };
+  const url = "https://example.test/wiki/file?view=full";
+  const msgs = [
+    { id: "notice-1", text: "第一条评论摘要", doc_notice: { id: "notice-1", kind: "comment" } },
+    { id: "notice-2", text: "后续回复摘要", doc_notice: { id: "notice-2", kind: "reply" } },
+  ];
+  const comments = { status: "ok", can_reply: true, comments: [{
+    id: "thread", quote: "批注原文", block: "example_block", next: "page",
+    replies: [
+      { id: "root", author: "示例作者", text: "请查阅说明", parts: [
+        { text: "请查阅\n" }, { text: "<说明>", url: "http://example.test/docx/reference" },
+        { text: "失效链接", url: "javascript:alert(1)" }, { text: "无协议链接", url: "//example.test" },
+        { text: "含空格", url: "https://example.test/raw space" }, { text: "含制表符", url: "https://example.test/raw\tpath" },
+        { text: "已编码空格", url: "https://example.test/encoded%20space" },
+      ] },
+      { id: "second", text: "已补充", at_me: true },
+    ],
+  }, { id: "whole", whole: true, title: "另一条讨论", replies: [] }] };
+  const html = render({ conv, msgs, doc: { url, result: comments } });
+  assert.match(html, /示例文档 &lt;草稿&gt;/);
+  assert.match(html, /href="https:\/\/example.test\/wiki\/file\?view=full"/);
+  assert.match(html, /href="https:\/\/example.test\/wiki\/file\?view=full&amp;preview_comment_id=thread#example_block"/);
+  assert.match(html, /href="http:\/\/example.test\/docx\/reference"[^>]*>&lt;说明&gt;<\/a>/);
+  assert.match(html, /请查阅\n/);
+  assert.doesNotMatch(html, /href="(?:javascript:|\/\/|https:\/\/example.test\/raw)/);
+  assert.match(html, /href="https:\/\/example.test\/encoded%20space"/);
+  for (const text of ["批注原文", "1+ 条回复", "另一条讨论", "加载更多回复", "@你", "已补充"]) {
+    assert.ok(html.includes(text), text);
+  }
+  const result = { status: "web_unavailable" };
+  const setup = render({ conv, msgs, doc: { url, result } });
+  assert.match(setup, /暂时无法读取完整评论/);
+  assert.doesNotMatch(setup, /授权|#\/auto\/hooks/);
+  assert.match(setup, /第一条评论摘要/);
+  assert.match(setup, /后续回复摘要/);
+  assert.match(setup, /href="https:\/\/example.test\/wiki\/file\?view=full"/);
+  assert.doesNotMatch(setup, /#example_block/);
+});
+
+test("AI drafts display the comment excerpts used for drafting", async () => {
+  const handlers = new Map();
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  const document = {
+    querySelector: () => null,
+    addEventListener: (type, handler) => handlers.set(type, handler),
+  };
+  loadDocs({ window, document, URL, CSS: { escape: String } });
+  const docs = window.collieInboxDocs;
+  const detail = { conv: { id: "doc:example", name: "示例文档" }, doc: { result: {
+    status: "ok", can_draft: true, comments: [{ id: "thread", block: "block", quote: "批注示例", replies: [] }],
+  } } };
+  const actions = [];
+  docs.bind(async (url, options) => {
+    if (url === "/api/inbox/draft?id=draft") return { status: "done", draft: "回复草稿示例" };
+    const action = options.body.action;
+    actions.push(action);
+    assert.equal(action, "draft");
+    return { id: "draft", context: ["引用：批注示例", "示例作者：评论内容"] };
+  });
+  const click = (dataset) => {
+    const button = { dataset, closest: () => ({ dataset: { docCard: detail.conv.id } }) };
+    return handlers.get("click")({ target: { closest: () => button } });
+  };
+
+  docs.render(detail);
+  await click({ docMode: "ai" });
+  await click({ docAction: "generate" });
+  await new Promise(setImmediate);
+  const drafted = docs.render(detail);
+  assert.match(drafted, /<details class="doc-context">[^]*示例作者：评论内容[^]*<\/details>/);
+  assert.deepEqual(actions, ["draft"]);
+});
+
+function documentFixture() {
+  const handlers = new Map(), timers = new Map(), calls = [];
+  let now = 1, activeCard, finishPrepare;
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  const dialog = { close: (value) => calls.push({ dialog: value }) };
+  const context = loadDocs({
+    window, URL, CSS: { escape: String }, Date: { now: () => now },
+    document: {
+      querySelector: (selector) => selector === ".doc-card" ? activeCard : null,
+      querySelectorAll: () => [dialog],
+      addEventListener: (type, handler) => handlers.set(type, handler),
+    },
+    setTimeout: (fn, delay) => { timers.set(fn, now + delay); return fn; },
+    clearTimeout: (fn) => timers.delete(fn),
+  });
+  const docs = window.collieInboxDocs;
+  docs.bind(async (_url, { body }) => {
+    calls.push(body);
+    if (body.action === "ai_settings") {
+      const { on, ...settings } = body.settings;
+      return { available: true, enabled: on ?? true, trigger: "/ask", handler: "agent", ...settings };
+    }
+    if (body.action === "prepare_reply") return new Promise((resolve) => { finishPrepare = resolve; });
+    if (body.action === "replies") return { next: body.cursor === "reply-first" ? "reply-next" : "", replies: [{ id: "loaded", text: "Loaded reply" }] };
+    assert.equal(body.action, "list");
+    return { next: "comments-next", comments: [{ id: "loaded-thread", title: "Loaded discussion" }] };
+  });
+  const detail = (id) => ({
+    conv: { id: "larkx:doc:" + id, name: "Sample document", kind: "doc" },
+    doc: { result: { status: "ok", next: "comments-first", can_reply: true, comments: [
+      { id: "thread", replies: [{ id: "first", text: "First reply" }], next: "reply-first" },
+    ] } },
+  });
+  const card = (detail) => {
+    const scroller = { querySelector: () => null, addEventListener() {}, removeEventListener() {} };
+    return {
+      dataset: { docCard: detail.conv.id },
+      querySelector: () => scroller,
+      remove() { activeCard = null; calls.push({ removed: detail.conv.id }); },
+    };
+  };
+  return {
+    docs, context, detail, calls, timers, ...window.collieInboxHistory,
+    finishPrepare: () => finishPrepare({ ref: "reply", account: "account-a" }),
+    mount(detail) { activeCard = card(detail); docs.mount(activeCard); return activeCard; },
+    click(detail, docAction, fields) {
+      const button = { dataset: { docAction, ...fields }, closest: () => card(detail) };
+      return handlers.get("click")({ target: { closest: () => button } });
+    },
+    advance(ms) {
+      now += ms;
+      for (const [fn, at] of [...timers]) {
+        if (at > now) continue;
+        timers.delete(fn);
+        fn();
+      }
+    },
+  };
+}
+
+test("document headers prefer the resolved Wiki target and fall back to the conversation type", () => {
+  const { docs, detail } = documentFixture();
+  const wiki = detail("wiki-icon");
+  wiki.conv.doc_type = "wiki";
+  const icon = (input) => docs.render(input).match(/class="inbox-ava"><svg class="lark-doc-icon" data-doc-icon="([^"]+)"/)?.[1];
+  assert.equal(icon(wiki), "wiki");
+  wiki.doc.result.target_type = "sheets";
+  assert.equal(icon(wiki), "sheet");
+  wiki.doc.result.target_type = "";
+  assert.equal(icon(wiki), "wiki");
+});
+
+test("releasing a document starts expiration and preserves its draft after reclaiming pages", async () => {
+  const f = documentFixture(), doc = f.detail("first");
+  f.docs.render(doc);
+  const card = f.mount(doc);
+  assert.equal(f.docs.prefill(doc, "Independent draft"), true);
+  await f.click(doc, "replies");
+  await f.click(doc, "list");
+  f.advance(f.DETAIL_TTL_MS + 1);
+  const refreshed = f.docs.render(f.detail("first"));
+  assert.match(refreshed, /Loaded reply/);
+  assert.match(refreshed, /Loaded discussion/);
+  await f.click(doc, "replies");
+  await f.click(doc, "list");
+  assert.deepEqual(f.calls.map((body) => body.cursor), ["reply-first", "comments-first", "reply-next", "comments-next"]);
+
+  f.docs.release(card);
+  assert.equal(f.timers.size, 1);
+  f.advance(f.DETAIL_TTL_MS);
+  assert.equal(f.timers.size, 0);
+  const reopened = f.docs.render(f.detail("first"));
+  assert.doesNotMatch(reopened, /Loaded reply|Loaded discussion/);
+  assert.match(reopened, /Independent draft/);
+  await f.click(doc, "replies");
+  await f.click(doc, "list");
+  assert.deepEqual(f.calls.slice(-2).map((body) => body.cursor), ["reply-first", "comments-first"]);
+});
+
+test("opening beyond the document limit discards the least recently used pages", async () => {
+  const f = documentFixture();
+  const docs = Array.from({ length: f.DETAIL_CACHE_SIZE + 1 }, (_, index) => f.detail(index));
+  for (const doc of docs.slice(0, -1)) {
+    f.docs.render(doc);
+    await f.click(doc, "replies");
+  }
+  f.docs.render(docs[0]);
+  f.docs.render(docs.at(-1));
+  assert.match(f.docs.render(docs[0]), /Loaded reply/);
+  assert.doesNotMatch(f.docs.render(docs[1]), /Loaded reply/);
+});
+
+test("an account switch observed on inbox refresh clears mounted and cached document data", async () => {
+  const f = documentFixture(), detail = f.detail("first"), id = detail.conv.id;
+  let channel = { account_key: "first-account" };
+  const inboxDetails = new Map([
+    [id, { detail }],
+    ["chat", { detail: { conv: { id: "chat" } } }],
+  ]);
+  const closed = [];
+  Object.assign(f.context, {
+    inboxDetails, inboxCur: id, autoData: { inbox: { channel_sync: { larkx: channel } } },
+    api: async () => ({ channel_sync: { larkx: channel } }),
+    collieExt: { learn() {} },
+    closeInboxConv: (...args) => closed.push(args),
+  });
+  const app = readAppSource();
+  const part = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
+  const { fetchAuto, activeRequest } = vm.runInContext([
+    'const AUTO_PATH = { inbox: "/api/inbox" }; const autoInflight = {}, autoErr = {}; const view = "auto";',
+    'let inboxDocAccount, inboxLoading = { id: inboxCur };',
+    part("  function forgetInboxDocAccount()", "  function forgetInboxExtension("),
+    part("  function fetchAuto(", "  let activeInboxLink"),
+    "({fetchAuto, activeRequest: () => inboxLoading})",
+  ].join("\n"), f.context);
+
+  f.docs.render(detail);
+  const card = f.mount(detail);
+  f.docs.prefill(detail, "Account draft");
+  await f.click(detail, "replies");
+  const preparing = f.click(detail, "review");
+
+  channel = { state: "pending" };
+  await fetchAuto("inbox");
+  assert.equal(inboxDetails.has(id), true);
+  assert.deepEqual(closed, []);
+
+  channel = { account_key: "second-account" };
+  await fetchAuto("inbox");
+  assert.equal(activeRequest(), null);
+  assert.equal(card._releaseDoc, undefined);
+  assert.deepEqual([...inboxDetails.keys()], ["chat"]);
+  assert.deepEqual(closed, [[true, false]]);
+  assert.deepEqual(f.calls.slice(-2), [{ removed: id }, { dialog: "cancel" }]);
+  f.finishPrepare();
+  await preparing;
+  assert.deepEqual(f.calls.slice(-2), [{ removed: id }, { dialog: "cancel" }]);
+  assert.doesNotMatch(f.docs.render(f.detail("first")), /Loaded reply|Account draft/);
+});
+
+
+test("whole-comment reply input follows the current action capabilities", () => {
+  const handlers = new Map();
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  const document = { addEventListener: (type, handler) => handlers.set(type, handler) };
+  loadDocs({ window, document, URL });
+  const docs = window.collieInboxDocs;
+  const result = { status: "ok", can_reply: true, can_reply_whole: true,
+    comments: [{ id: "whole", whole: true, replies: [] }] };
+  const conv = { id: "doc:whole", name: "示例文档" };
+  const preview = { disabled: true };
+  const card = { dataset: { docCard: conv.id }, querySelector: () => preview };
+  const input = (value) => handlers.get("input")({ target: { value, matches: () => true, closest: () => card } });
+  docs.bind(async () => {});
+  docs.render({ conv, doc: { result } });
+  input("全文评论回复");
+  assert.equal(preview.disabled, false);
+  input(" ");
+  assert.equal(preview.disabled, true);
+  docs.render({ conv, doc: { result: { ...result, can_reply_whole: false } } });
+  input("全文评论回复");
+  assert.equal(preview.disabled, true);
+});
+
+test("a switched scan account displays a prompt to reopen the document", () => {
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  loadDocs({ window, URL });
+  const html = window.collieInboxDocs.render({
+    conv: { id: "doc:switched", name: "示例文档" },
+    doc: { result: { status: "account_mismatch" } },
+  });
+  assert.match(html, /扫码账号已变更，请重新打开文档/);
+});
+
+test("comment links replace old preview IDs and locate threads without blocks", async () => {
+  const handlers = new Map();
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "").replaceAll("&", "&amp;") }, collieIcons: { svg: () => "" } };
+  const document = { querySelector: () => null, addEventListener: (type, handler) => handlers.set(type, handler) };
+  loadDocs({ window, document, URL, CSS: { escape: String } });
+  const docs = window.collieInboxDocs;
+  docs.bind(async () => {});
+  for (const route of ["docx", "wiki", "sheets", "base"]) {
+    const conv = { id: "doc:links-" + route, name: "示例文档" };
+    const url = "https://example.test/" + route + "/file?preview_comment_id=old&view=full#old_block";
+    const result = { status: "ok", comments: [{ id: "one", block: "new_block", replies: [] }, { id: "two", replies: [] }] };
+    const detail = { conv, doc: { result, url } };
+    const anchor = (html) => html.match(/href="([^"]+)"[^>]*>定位到评论<\/a>/)[1];
+    const first = anchor(docs.render(detail));
+    const base = "https://example.test/" + route + "/file?preview_comment_id=";
+    assert.equal(first, base + "one&amp;view=full" + (["docx", "wiki"].includes(route) ? "#new_block" : ""));
+    const button = { dataset: { docThread: "two" }, closest: () => ({ dataset: { docCard: conv.id } }) };
+    await handlers.get("click")({ target: { closest: () => button } });
+    assert.equal(anchor(docs.render(detail)), base + "two&amp;view=full");
+  }
+});
+
+test("document detail shows unconfirmed read-back only when needed", () => {
+  const window = { collieMarkdown: { esc: (text) => String(text ?? "") }, collieIcons: { svg: () => "" } };
+  loadDocs({ window, URL });
+  const render = window.collieInboxDocs.render;
+  const detail = { conv: { id: "doc:read", name: "示例文档", unread: 0, app_unread: 2 },
+    msgs: [{ id: "notice", text: "文档通知", doc_notice: { unread: true, seen: true } }],
+    doc: { read_back: true, result: { status: "ok" } } };
+  assert.match(render(detail), /飞书仍有未读通知。重新打开文档可同步/);
+  assert.match(render({ ...detail, read_error: "飞书已读尚未确认" }), /飞书已读尚未确认/);
+  assert.doesNotMatch(render({ ...detail, doc: { ...detail.doc, read_back: false } }), /重新打开文档|同步为飞书已读/);
+  assert.doesNotMatch(render({ ...detail, conv: { ...detail.conv, app_unread: 0 } }), /重新打开文档|同步为飞书已读/);
+});
+
+test("document AI switch and receipts stay on the anchored comment thread", async () => {
+  const { docs, detail } = documentFixture();
+  const input = detail("doc:ai");
+  input.doc.ai = { available: true, enabled: true, trigger: "/ask", threads: {
+    second: [{ reply: "r2", state: "sent", text: "示例回执" }, { reply: "r3", state: "working" }],
+    first: [{ reply: "r1", state: "failed", reason: "无评论写入权限" }],
+  } };
+  input.msgs = [{ id: "doc:7", doc_notice: { id: "7", comment_id: "second", kind: "reply" } }];
+  input.doc.result.comments = [{ id: "first", title: "第一串", replies: [] }, { id: "second", title: "第二串", replies: [] }];
+  const html = docs.render(input);
+  assert.match(html, /role="switch" aria-checked="true"/);
+  assert.match(html, /conv-ai-lab">AI<\/span>/);
+  assert.match(html, /conv-cfg-btn.*aria-expanded="false"/);
+  assert.match(html, /第二串.*待处理/s);
+  assert.match(html, /AI 已回发.*示例回执.*AI 回评进行中/s);
+  assert.doesNotMatch(html, /无评论写入权限/);
+});
+
+test("document settings reuse the chat controls and post a document-only patch", async () => {
+  const { docs, detail, click, calls } = documentFixture();
+  const input = detail("settings");
+  input.doc.ai = { available: true, enabled: true, trigger: "/ask", all: true, anyone: true, handler: "agent", worker: "larkx-document" };
+  docs.render(input);
+  await click(input, "ai-panel");
+  const open = docs.render(input);
+  assert.match(open, /conv-settings/);
+  assert.match(open, /忽略 \/ask 开头（全量触发）/);
+  assert.match(open, /谁能唤起.*只有我.*任何人/s);
+  assert.match(open, /允许危险操作/);
+  assert.match(open, /交给.*Collie.*专属 agent.*larkx-document/s);
+  assert.match(open, /保存文档上下文/);
+  await click(input, "ai-toggle", { docSetting: "handler", docValue: "collie" });
+  assert.equal(calls.at(-1).action, "ai_settings");
+  assert.equal(JSON.stringify(calls.at(-1).settings), '{"handler":"collie"}');
+  assert.match(docs.render(input), /由 Collie 处理并回复原评论串/);
+});
+
+test("initial document poll preserves an expanded receipt when another thread changes", async () => {
+  const { context, refreshDocAI } = documentFixture();
+  context.document.visibilityState = "visible";
+  const receipt = { state: "sent", text: "回执" };
+  const ai = { available: true, enabled: true, threads: { current: [receipt] } };
+  const state = { detail: { doc: { ai } }, thread: "current", threads: new Map() };
+  let replacements = 0;
+  const status = { set innerHTML(_html) { replacements++; } };
+  const card = { isConnected: true, querySelector: (key) => key === "[data-doc-ai-status]" ? status : null };
+  await refreshDocAI(async () => ({ ...ai, threads: { ...ai.threads, other: [{ state: "working" }] } }))(card, state);
+  assert.equal(replacements, 0);
+});

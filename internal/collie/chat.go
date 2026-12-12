@@ -1,22 +1,20 @@
 package collie
 
 import (
-	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
-	"io"
+	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 )
 
 // Message is one entry of the conversation view that wraps an agent terminal.
 type Message struct {
-	Kind string `json:"kind"` // user | assistant | tool | ask
+	Kind string `json:"kind"` // user | assistant | tool | ask | compaction | retry
 	Text string `json:"text,omitempty"`
 	Name string `json:"name,omitempty"`
 	// ask: the agent's question to the human (Claude's AskUserQuestion, or
@@ -26,213 +24,26 @@ type Message struct {
 	Input   string   `json:"input,omitempty"`
 	Output  string   `json:"output,omitempty"`
 	Error   bool     `json:"error,omitempty"`
-	at      int64    // where in the log its line starts
-}
-
-// transcript incrementally parses an agent's JSONL session log.
-type transcript struct {
-	path    string
-	format  string // claude | codex | agy
-	offset  int64
-	msgs    []*Message
-	tools   map[string]*Message
-	pending []*Message // agy: tool calls waiting for their output, in order
-	lastID  string
-	dropped int   // messages trimmed off the front, so positions stay stable
-	partial bool  // offset may be mid-line: skip to the next line first
-	began   int64 // where reading started (0: the top of the log)
-	lineAt  int64 // where the line being parsed starts
-	limit   int64 // stop reading here (0: at the end)
-}
-
-const (
-	maxMessages = 60 // what a viewer gets first; older ones load on demand
-	maxOutput   = 1600
-	maxInput    = 400
-)
-
-func newTranscript(path, format string) *transcript {
-	if format == "agy" {
-		// transcript.jsonl cuts long messages ("<truncated 3142 bytes>");
-		// Antigravity keeps the whole of them, line for line, next to it.
-		if full := strings.TrimSuffix(path, "transcript.jsonl") + "transcript_full.jsonl"; full != path && isFile(full) {
-			path = full
-		}
-	}
-	return &transcript{path: path, format: format, tools: map[string]*Message{}}
-}
-
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= n {
-		return s
-	}
-	cut := n
-	for cut > 0 && (s[cut]&0xC0) == 0x80 { // stay on a UTF-8 boundary
-		cut--
-	}
-	return s[:cut] + " …"
-}
-
-// update reads any complete lines appended since the last call. It reports
-// whether the conversation changed.
-func (t *transcript) update() bool {
-	f, err := os.Open(t.path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || fi.Size() == t.offset {
-		return false
-	}
-	if fi.Size() < t.offset { // rewritten
-		*t = *newTranscript(t.path, t.format)
-	}
-	f.Seek(t.offset, io.SeekStart)
-	r := bufio.NewReaderSize(f, 1<<20)
-	if t.partial {
-		skip, err := r.ReadBytes('\n')
-		if err != nil {
-			return false
-		}
-		t.offset += int64(len(skip))
-		t.partial = false
-		t.began = t.offset
-	}
-	changed := false
-	for t.limit == 0 || t.offset < t.limit {
-		line, err := r.ReadBytes('\n')
-		if err != nil { // incomplete trailing line: retry next tick
-			break
-		}
-		t.lineAt = t.offset
-		t.offset += int64(len(line))
-		changed = t.line(line) || changed
-	}
-	if len(t.msgs) > maxMessages*2 && t.limit == 0 { // a bounded read keeps all it reads
-		t.dropped += len(t.msgs) - maxMessages
-		t.msgs = append([]*Message(nil), t.msgs[len(t.msgs)-maxMessages:]...)
-	}
-	return changed
-}
-
-// openTail reads only the end of a long log: enough of it to fill the view,
-// growing the window when the last few megabytes hold too few messages. A
-// 40 MB Claude session otherwise takes most of a second to open.
-func (t *transcript) openTail() {
-	fi, err := os.Stat(t.path)
-	if err != nil {
-		return
-	}
-	for win := int64(1 << 20); ; win *= 4 {
-		*t = *newTranscript(t.path, t.format)
-		if win >= fi.Size() {
-			t.update()
-			return
-		}
-		t.offset, t.partial = fi.Size()-win, true
-		t.update()
-		if len(t.msgs) >= maxMessages/2 {
-			return
-		}
-	}
-}
-
-// msgSync sends a transcript to one viewer as patches: the first carries the
-// whole view, later ones only the messages from the first one that changed
-// (a tool call gets its output, a new message lands), so a long conversation
-// is not sent again on every line.
-type msgSync struct {
-	sent map[int]string // position → the message as last sent
-}
-
-type msgPatch struct {
-	Base    int        `json:"base"` // position of the first message in the view
-	From    int        `json:"from"` // position of msgs[0]
-	Msgs    []*Message `json:"msgs"`
-	Earlier int64      `json:"earlier,omitempty"` // cursor for older messages (see earlier)
-}
-
-// patch: what changed since the last call, or nil.
-func (m *msgSync) patch(t *transcript) *msgPatch {
-	view := t.view()
-	base := t.dropped + len(t.msgs) - len(view)
-	enc := make([]string, len(view))
-	for i, msg := range view {
-		b, _ := json.Marshal(msg)
-		enc[i] = string(b)
-	}
-	from := base + len(view)
-	if m.sent == nil {
-		from = base
-	} else {
-		for i, s := range enc {
-			if m.sent[base+i] != s {
-				from = base + i
-				break
-			}
-		}
-		if from == base+len(view) && len(m.sent) == len(view) {
-			if _, ok := m.sent[base]; ok {
-				return nil
-			}
-		}
-	}
-	m.sent = make(map[int]string, len(enc))
-	for i, s := range enc {
-		m.sent[base+i] = s
-	}
-	return &msgPatch{Base: base, From: from, Msgs: append([]*Message{}, view[from-base:]...), Earlier: t.earlierCursor()}
-}
-
-func (t *transcript) add(m *Message) { m.at = t.lineAt; t.msgs = append(t.msgs, m) }
-
-// earlierCursor: where the messages before the view end, or 0 when the view
-// starts at the top of the log.
-func (t *transcript) earlierCursor() int64 {
-	view := t.view()
-	if len(view) == 0 || (t.began == 0 && len(view) == len(t.msgs) && t.dropped == 0) {
-		return 0
-	}
-	return view[0].at
-}
-
-// earlierMessages reads the messages whose lines start before `before`: the
-// last `want` of them, and the cursor for the ones before those (0: none).
-// It reads a little past `before` too, so a tool call there gets its output.
-func earlierMessages(path, format string, before int64, want int) ([]*Message, int64) {
-	fi, err := os.Stat(path)
-	if err != nil || before <= 0 {
-		return nil, 0
-	}
-	end := min(fi.Size(), before+1<<20)
-	for win := int64(4 << 20); ; win *= 4 {
-		t := newTranscript(path, format)
-		if start := before - win; start > 0 {
-			t.offset, t.partial = start, true
-		}
-		t.limit = end
-		t.update()
-		var keep []*Message
-		for _, m := range t.msgs {
-			if m.at < before {
-				keep = append(keep, m)
-			}
-		}
-		// Read from the top of the log: nothing is older than what we have.
-		top := t.began == 0
-		if len(keep) > want {
-			keep = keep[len(keep)-want:]
-			return keep, keep[0].at
-		}
-		if top {
-			if t.dropped > 0 && len(keep) > 0 {
-				return keep, keep[0].at
-			}
-			return keep, 0
-		}
-	}
+	// ToolDone records a tool result even when it carried no displayable output.
+	ToolDone bool `json:"tool_done,omitempty"`
+	// TurnMS: this message ends a turn that took this long, so the
+	// steps before it can fold away once the turn is done.
+	TurnMS      int64        `json:"turn_ms,omitempty"`
+	TurnDone    bool         `json:"turn_done,omitempty"`
+	ToolFiles   []*TurnFile  `json:"tool_files,omitempty"`
+	ToolFailure string       `json:"tool_failure,omitempty"`
+	ToolAt      int64        `json:"tool_at,omitempty"`
+	ToolEndAt   int64        `json:"tool_end_at,omitempty"`
+	ToolRunning bool         `json:"tool_running,omitempty"`
+	ToolStep    int          `json:"tool_step,omitempty"`
+	TurnFiles   *turnSummary `json:"turn_files,omitempty"`
+	toolEvent   bool
+	turnFiles   []*TurnFile
+	at          int64 // where in the log its line starts
+	agyStep     int
+	agyHasStep  bool
+	wbHidden    bool // private Workbench turn or unknown leading fragment of a log
+	compact     bool // synthetic context summary, not a new user turn
 }
 
 // line parses one complete log line.
@@ -258,6 +69,166 @@ func noise(s string) bool {
 	s = strings.TrimSpace(s)
 	return s == "" || strings.HasPrefix(s, "<") || strings.HasPrefix(s, "# AGENTS.md") ||
 		strings.HasPrefix(s, "Caveat: ")
+}
+
+const (
+	pastedOpenPrefix  = "<pasted_content"
+	pastedClosePrefix = "</pasted_content"
+)
+
+// parsePastedTag checks whether s[i:] starts with prefix ("<pasted_content" or
+// "</pasted_content") followed by ">" or whitespace and a closing ">" on the
+// same line without an intervening "<".
+func parsePastedTag(s string, i int, prefix string) (attrs string, end int, ok bool) {
+	if !strings.HasPrefix(s[i:], prefix) {
+		return "", 0, false
+	}
+	after := i + len(prefix)
+	if after >= len(s) {
+		return "", 0, false
+	}
+	c := s[after]
+	if c != '>' && c != ' ' && c != '\t' {
+		return "", 0, false
+	}
+	rel := strings.IndexAny(s[after:], "><\r\n")
+	if rel < 0 || s[after+rel] != '>' {
+		return "", 0, false
+	}
+	return strings.TrimSpace(s[after : after+rel]), after + rel + 1, true
+}
+
+func findPastedClose(s string, start int, openAttrs string) (closeStart, closeEnd int, ok bool) {
+	if openAttrs != "" {
+		depth := 0
+		for i := start; i < len(s); {
+			rel := strings.IndexByte(s[i:], '<')
+			if rel < 0 {
+				break
+			}
+			i += rel
+			if attrs, end, matched := parsePastedTag(s, i, pastedOpenPrefix); matched {
+				if attrs == openAttrs {
+					depth++
+				}
+				i = end
+				continue
+			}
+			if attrs, end, matched := parsePastedTag(s, i, pastedClosePrefix); matched {
+				if attrs == openAttrs {
+					if depth == 0 {
+						return i, end, true
+					}
+					depth--
+				}
+				i = end
+				continue
+			}
+			i++
+		}
+	}
+	depth := 0
+	for i := start; i < len(s); {
+		rel := strings.IndexByte(s[i:], '<')
+		if rel < 0 {
+			break
+		}
+		i += rel
+		if _, end, matched := parsePastedTag(s, i, pastedOpenPrefix); matched {
+			depth++
+			i = end
+			continue
+		}
+		if attrs, end, matched := parsePastedTag(s, i, pastedClosePrefix); matched {
+			if depth == 0 {
+				if attrs == "" {
+					return i, end, true
+				}
+			} else {
+				depth--
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	return 0, 0, false
+}
+
+func stripOneOuterNewline(s string) string {
+	if strings.HasPrefix(s, "\r\n") {
+		s = s[2:]
+	} else if strings.HasPrefix(s, "\n") {
+		s = s[1:]
+	}
+	if strings.HasSuffix(s, "\r\n") {
+		s = s[:len(s)-2]
+	} else if strings.HasSuffix(s, "\n") {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// unwrapPastedContent strips Claude Code's <pasted_content ...>...</pasted_content ...>
+// wrappers while leaving unrelated XML/system tags intact for noise().
+func unwrapPastedContent(s string) string {
+	return unwrapPastedContentDepth(s, 0)
+}
+
+func unwrapPastedContentDepth(s string, depth int) string {
+	if depth >= 16 || !strings.Contains(s, pastedOpenPrefix) {
+		return s
+	}
+	var b strings.Builder
+	pos := 0
+	changed := false
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], pastedOpenPrefix)
+		if rel < 0 {
+			if changed {
+				b.WriteString(s[pos:])
+			}
+			break
+		}
+		tagStart := pos + rel
+		attrs, openEnd, ok := parsePastedTag(s, tagStart, pastedOpenPrefix)
+		if !ok {
+			if changed {
+				b.WriteString(s[pos : tagStart+len(pastedOpenPrefix)])
+			}
+			pos = tagStart + len(pastedOpenPrefix)
+			continue
+		}
+		closeStart, closeEnd, ok := findPastedClose(s, openEnd, attrs)
+		if !ok {
+			if changed {
+				b.WriteString(s[pos:openEnd])
+			}
+			pos = openEnd
+			continue
+		}
+		if !changed {
+			b.Grow(len(s))
+			b.WriteString(s[:tagStart])
+			changed = true
+		} else {
+			b.WriteString(s[pos:tagStart])
+		}
+		inner := stripOneOuterNewline(s[openEnd:closeStart])
+		b.WriteString(unwrapPastedContentDepth(inner, depth+1))
+		pos = closeEnd
+	}
+	if !changed {
+		return s
+	}
+	return strings.Trim(b.String(), "\r\n")
+}
+
+// Claude Code can log a continuation summary without isCompactSummary.
+func isClaudeCompactContinuation(s string) bool {
+	const prefix = "this session is being continued from a previous conversation that ran out of context"
+	s = strings.TrimSpace(s)
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func toolSummary(name string, raw json.RawMessage) string {
@@ -318,10 +289,19 @@ func textOf(raw json.RawMessage) string {
 
 func (t *transcript) claudeLine(line []byte) bool {
 	var e struct {
-		Type      string `json:"type"`
-		IsMeta    bool   `json:"isMeta"`
-		Sidechain bool   `json:"isSidechain"`
-		Message   struct {
+		Type             string          `json:"type"`
+		Operation        string          `json:"operation"`
+		CommandUUID      string          `json:"commandUuid"`
+		Content          json.RawMessage `json:"content"`
+		Cwd              string          `json:"cwd"`
+		Timestamp        string          `json:"timestamp"`
+		ToolUseResult    json.RawMessage `json:"toolUseResult"`
+		Subtype          string          `json:"subtype"`
+		DurationMS       int64           `json:"durationMs"`
+		IsMeta           bool            `json:"isMeta"`
+		Sidechain        bool            `json:"isSidechain"`
+		IsCompactSummary bool            `json:"isCompactSummary"`
+		Message          struct {
 			ID      string          `json:"id"`
 			Content json.RawMessage `json:"content"`
 		} `json:"message"`
@@ -341,6 +321,14 @@ func (t *transcript) claudeLine(line []byte) bool {
 	}
 	if json.Unmarshal(line, &e) != nil || e.Sidechain {
 		return false
+	}
+	if e.Type == "queue-operation" {
+		t.updateClaudeQueue(e.Operation, e.CommandUUID, promptText(e.Content))
+		return false // Live queue entries do not enter transcript history.
+	}
+	t.setTurnCwd(e.Cwd)
+	if e.Type == "system" && e.Subtype == "turn_duration" {
+		return t.endTurn(e.DurationMS)
 	}
 	// What the human typed while the agent was busy is logged as a queued
 	// command once the agent takes it, not as a user line.
@@ -363,6 +351,12 @@ func (t *transcript) claudeLine(line []byte) bool {
 	if len(e.Message.Content) == 0 {
 		return false
 	}
+	if e.Type == "user" && e.IsCompactSummary {
+		if text := unwrapPastedContent(textOf(e.Message.Content)); !noise(text) {
+			return t.addClaudeUser(text, true)
+		}
+		return false
+	}
 	if e.IsMeta {
 		// A message Collie delivered through the peer inbox is logged as meta; it is the human's.
 		if e.Type != "user" || e.Origin == nil || e.Origin.Kind != "peer" || e.Origin.Name != "Collie" {
@@ -380,15 +374,14 @@ func (t *transcript) claudeLine(line []byte) bool {
 	case "user":
 		var s string
 		if json.Unmarshal(e.Message.Content, &s) == nil {
+			s = unwrapPastedContent(s)
 			if body, ok := collieBody(s); ok {
 				s = body // a message Collie delivered through the peer inbox
 			}
 			if noise(s) {
 				return false
 			}
-			t.add(&Message{Kind: "user", Text: s})
-			t.lastID = ""
-			return true
+			return t.addClaudeUser(s, false)
 		}
 		var blocks []struct {
 			Type      string          `json:"type"`
@@ -405,22 +398,20 @@ func (t *transcript) claudeLine(line []byte) bool {
 			switch b.Type {
 			case "tool_result":
 				if m := t.tools[b.ToolUseID]; m != nil {
-					m.Output = clip(textOf(b.Content), maxOutput)
-					m.Error = b.IsError
+					m.ToolEndAt = timestampMillis(e.Timestamp)
+					m.finishClaudeTurnTool(textOf(b.Content), b.IsError, e.ToolUseResult, len(blocks) == 1)
 					changed = true
 				}
 			case "text":
-				if !noise(b.Text) {
-					text = append(text, b.Text)
+				if bt := unwrapPastedContent(b.Text); !noise(bt) {
+					text = append(text, bt)
 				}
 			case "image":
 				text = append(text, imageToken(b.Source))
 			}
 		}
 		if len(text) > 0 {
-			t.add(&Message{Kind: "user", Text: strings.Join(text, "\n")})
-			t.lastID = ""
-			changed = true
+			return t.addClaudeUser(strings.Join(text, "\n"), false)
 		}
 		return changed
 	case "assistant":
@@ -456,6 +447,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 					continue
 				}
 				m := &Message{Kind: "tool", Name: b.Name, Input: toolSummary(b.Name, b.Input)}
+				t.startTurnTool(m, b.Input, agyTime(e.Timestamp))
 				t.tools[b.ID] = m
 				t.add(m)
 				changed = true
@@ -467,24 +459,52 @@ func (t *transcript) claudeLine(line []byte) bool {
 	return false
 }
 
+func (t *transcript) addClaudeUser(text string, markedCompact bool) bool {
+	if markedCompact || isClaudeCompactContinuation(text) {
+		t.add(&Message{Kind: "compaction", Text: strings.TrimSpace(text), compact: true})
+	} else {
+		t.add(&Message{Kind: "user", Text: text})
+	}
+	t.lastID = ""
+	return true
+}
+
 func (t *transcript) codexLine(line []byte) bool {
 	var e struct {
-		Type    string `json:"type"`
+		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
+		Metadata  struct {
+			CompactionOutput bool `json:"compaction_output"`
+		} `json:"metadata"`
 		Payload struct {
-			Type      string          `json:"type"`
-			Role      string          `json:"role"`
-			Content   json.RawMessage `json:"content"`
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-			Input     json.RawMessage `json:"input"`
-			CallID    string          `json:"call_id"`
-			Output    json.RawMessage `json:"output"`
+			Type       string          `json:"type"`
+			Role       string          `json:"role"`
+			Content    json.RawMessage `json:"content"`
+			Name       string          `json:"name"`
+			Arguments  json.RawMessage `json:"arguments"`
+			Input      json.RawMessage `json:"input"`
+			CallID     string          `json:"call_id"`
+			Cwd        string          `json:"cwd"`
+			Output     json.RawMessage `json:"output"`
+			DurationMS int64           `json:"duration_ms"` // event_msg task_complete: how long the turn took
 		} `json:"payload"`
 	}
-	if json.Unmarshal(line, &e) != nil || e.Type != "response_item" {
+	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
 	p := e.Payload
+	if e.Type == "session_meta" || e.Type == "turn_context" {
+		t.setTurnCwd(p.Cwd)
+	}
+	if e.Type == "event_msg" && p.Type == "task_complete" {
+		return t.endTurn(p.DurationMS)
+	}
+	if e.Type != "response_item" {
+		if e.Type == "event_msg" && (p.Type == "exec_command_end" || p.Type == "patch_apply_end") {
+			return t.codexToolEvent(line)
+		}
+		return false
+	}
 	switch p.Type {
 	case "message":
 		if p.Role != "user" && p.Role != "assistant" {
@@ -505,37 +525,131 @@ func (t *transcript) codexLine(line []byte) bool {
 		if len(parts) == 0 {
 			return false
 		}
-		t.add(&Message{Kind: p.Role, Text: strings.Join(parts, "\n\n")})
+		kind := p.Role
+		if e.Metadata.CompactionOutput {
+			kind = "compaction"
+		}
+		t.add(&Message{Kind: kind, Text: strings.Join(parts, "\n\n"), compact: e.Metadata.CompactionOutput})
 		return true
 	case "function_call", "custom_tool_call", "local_shell_call":
 		args := p.Arguments
 		if len(args) == 0 {
 			args = p.Input
 		}
-		m := &Message{Kind: "tool", Name: p.Name, Input: toolSummary(p.Name, args)}
+		m := &Message{Kind: "tool", Name: p.Name, Input: toolSummary(p.Name, args), compact: e.Metadata.CompactionOutput}
 		if m.Name == "" {
 			m.Name = "shell"
+		}
+		t.startTurnTool(m, args, agyTime(e.Timestamp))
+		if m.Name == "apply_patch" {
+			m.Input = turnPatchInput(m.turnFiles)
 		}
 		t.tools[p.CallID] = m
 		t.add(m)
 		return true
 	case "function_call_output", "custom_tool_call_output":
 		if m := t.tools[p.CallID]; m != nil {
-			m.Output = clip(textOf(p.Output), maxOutput)
+			output, failure, running := codexTurnOutput(m.Name, p.Output)
+			if !running && m.ToolEndAt == 0 {
+				m.ToolEndAt = timestampMillis(e.Timestamp)
+			}
+			if m.toolEvent {
+				if m.Output == "" && output != "" {
+					m.Output = clip(output, maxOutput)
+					return true
+				}
+				return false
+			}
+			if running {
+				m.Output = clip(output, maxOutput)
+				m.ToolRunning = true
+			} else {
+				m.ToolRunning = false
+				m.finishTurnTool(output, false, failure)
+			}
 			return true
 		}
 	}
 	return false
 }
 
+// endTurn marks the last message of a finished turn with how long it took.
+func (t *transcript) endTurn(ms int64) bool {
+	n := len(t.msgs)
+	if n == 0 || t.msgs[n-1].Kind == "user" || t.msgs[n-1].Kind == "compaction" || t.msgs[n-1].Kind == "retry" {
+		return false
+	}
+	if !t.msgs[n-1].TurnDone {
+		t.msgs[n-1].TurnFiles = t.completedTurnFiles()
+	}
+	t.msgs[n-1].TurnDone = true
+	t.msgs[n-1].TurnMS = max(ms, t.msgs[n-1].TurnMS)
+	return true
+}
+
+func (t *transcript) finishAgyTurn(at time.Time) {
+	var ms int64
+	if !t.asked.IsZero() && at.After(t.asked) {
+		ms = at.Sub(t.asked).Milliseconds()
+	}
+	t.endTurn(ms)
+	t.asked = time.Time{}
+}
+
+func timestampMillis(s string) int64 {
+	at := agyTime(s)
+	if at.IsZero() {
+		return 0
+	}
+	return at.UnixMilli()
+}
+
+// agyTime reads a step's created_at; zero when it is missing or unreadable,
+// which leaves the turn without a time.
+func agyTime(s string) time.Time {
+	at, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return at
+}
+
 var agyRequestRe = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+
+func (t *transcript) addAgyError(content string, at time.Time) bool {
+	if strings.TrimSpace(content) == "" {
+		return false
+	}
+	if len(t.pending) > 0 {
+		m := t.pending[0]
+		t.pending = t.pending[1:]
+		if !at.IsZero() {
+			m.ToolEndAt = at.UnixMilli()
+		}
+		m.finishTurnTool(agyOutput(content), true, "")
+		// A terminal quota error closes the turn once every in-flight tool has
+		// settled; other attempt errors keep the turn open for a retry.
+		if quotaReachedRe.MatchString(content) && len(t.pending) == 0 {
+			t.finishAgyTurn(at)
+		}
+		return true
+	}
+	t.add(&Message{Kind: "assistant", Text: "⚠ " + content, Error: true})
+	if quotaReachedRe.MatchString(content) {
+		t.finishAgyTurn(at)
+	}
+	return true
+}
 
 // agyLine parses Antigravity CLI's brain/<id>/.system_generated/logs/transcript.jsonl.
 func (t *transcript) agyLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
 		Source    string `json:"source"`
+		StepIndex *int   `json:"step_index"`
 		Content   string `json:"content"`
+		Error     string `json:"error"`
+		CreatedAt string `json:"created_at"`
 		ToolCalls []struct {
 			Name string          `json:"name"`
 			Args json.RawMessage `json:"args"`
@@ -543,6 +657,18 @@ func (t *transcript) agyLine(line []byte) bool {
 	}
 	if json.Unmarshal(line, &e) != nil {
 		return false
+	}
+	t.agyLineHasStep = false
+	if e.StepIndex != nil {
+		if _, mirrored := t.agyErrorSteps[*e.StepIndex]; mirrored && e.Type == "ERROR_MESSAGE" {
+			return false
+		}
+		if !t.agyHasStep {
+			t.agyDBNextStep = *e.StepIndex
+		}
+		t.agyHasStep = true
+		t.agyStep = max(t.agyStep, *e.StepIndex)
+		t.agyLineStep, t.agyLineHasStep = *e.StepIndex, true
 	}
 	switch e.Type {
 	case "USER_INPUT":
@@ -556,15 +682,21 @@ func (t *transcript) agyLine(line []byte) bool {
 			return false
 		}
 		t.add(&Message{Kind: "user", Text: text})
+		t.asked = agyTime(e.CreatedAt)
 		return true
 	case "PLANNER_RESPONSE":
 		changed := false
 		if strings.TrimSpace(e.Content) != "" {
 			t.add(&Message{Kind: "assistant", Text: e.Content})
 			changed = true
+			// An answer that calls no tools ends the turn.
+			if len(e.ToolCalls) == 0 {
+				t.finishAgyTurn(agyTime(e.CreatedAt))
+			}
 		}
 		for _, c := range e.ToolCalls {
 			m := &Message{Kind: "tool", Name: c.Name, Input: agyToolSummary(c.Args)}
+			t.startTurnTool(m, c.Args, agyTime(e.CreatedAt))
 			t.add(m)
 			t.pending = append(t.pending, m)
 			changed = true
@@ -576,15 +708,23 @@ func (t *transcript) agyLine(line []byte) bool {
 		}
 		m := t.pending[0]
 		t.pending = t.pending[1:]
-		m.Output = clip(agyOutput(e.Content), maxOutput)
-		m.Error = strings.Contains(e.Content, "exited with code") && !strings.Contains(e.Content, "exited with code 0")
+		m.ToolEndAt = timestampMillis(e.CreatedAt)
+		output := agyOutput(e.Content)
+		m.finishTurnTool(output, false, agyTurnFailure(m.Name, output))
 		return true
 	case "ERROR_MESSAGE":
-		if strings.TrimSpace(e.Content) == "" {
-			return false
+		content := e.Content
+		if strings.TrimSpace(content) == "" {
+			content = e.Error
 		}
-		t.add(&Message{Kind: "assistant", Text: "⚠ " + e.Content})
-		return true
+		changed := t.addAgyError(content, agyTime(e.CreatedAt))
+		if changed && t.includeAgyStepErrors && e.StepIndex != nil {
+			if t.agyErrorSteps == nil {
+				t.agyErrorSteps = map[int]struct{}{}
+			}
+			t.agyErrorSteps[*e.StepIndex] = struct{}{}
+		}
+		return changed
 	}
 	return false
 }
@@ -621,37 +761,65 @@ func agyOutput(s string) string {
 
 // ---------------------------------------------------------------- locating
 
-type agentDetail struct {
-	Agent   *string `json:"agent"`
-	Status  string  `json:"agent_status"`
-	Cwd     *string `json:"cwd"`
-	Session *struct {
-		Kind  string `json:"kind"`
-		Value string `json:"value"`
-	} `json:"agent_session"`
+type agentSession struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
 }
 
-var claimed = struct {
-	sync.Mutex
-	m map[string]string // transcript path → pane
-}{m: map[string]string{}}
+type agentDetail struct {
+	Agent                 *string       `json:"agent"`
+	Name                  string        `json:"name"`
+	Status                string        `json:"agent_status"`
+	Cwd                   *string       `json:"cwd"`
+	Session               *agentSession `json:"agent_session"`
+	TerminalTitle         string        `json:"terminal_title"`
+	TerminalTitleStripped string        `json:"terminal_title_stripped"`
+}
 
 // transcriptFor resolves (and caches) the transcript for the agent in a pane.
 func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
 	kind := deref(a.Agent)
+	cwd := deref(a.Cwd)
+	ordinary := cwd != "" && !s.isWorkbenchRouterDir(cwd)
 	sessKind, value := "", ""
 	if a.Session != nil {
 		sessKind, value = a.Session.Kind, a.Session.Value
 	}
-	ck := key + "|" + kind + "|" + sessKind + ":" + value
-	if tr := cache[ck]; tr != nil {
+	if kind == "agy" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		path, _ := s.agyPaneSession(ctx, pane, cwd, sessKind, value)
+		ck := key + "|agy"
+		path = transcriptPath(path, kind)
+		if path == "" {
+			delete(cache, ck)
+			return nil
+		}
+		if tr := cache[ck]; tr != nil && tr.path == path {
+			return tr
+		}
+		tr := newTranscript(path, kind)
+		tr.ordinary = ordinary
+		tr.setTurnCwd(cwd)
+		cache[ck] = tr
 		return tr
 	}
-	path, format := s.findTranscript(kind, sessKind, value, pane, deref(a.Cwd))
+	if kind == "codex" && value == "" {
+		value = s.codexIDByTitle(cmp.Or(a.TerminalTitleStripped, a.TerminalTitle), cwd)
+	}
+	ck := key + "|" + kind + "|" + sessKind + ":" + value
+	if tr := cache[ck]; tr != nil {
+		if kind != "codex" || !compressedCodex(tr.path, kind) || !isFile(strings.TrimSuffix(tr.path, codexZstSuffix)) {
+			return tr
+		}
+	}
+	path, format := s.findTranscript(kind, sessKind, value, pane, cwd)
 	if path == "" {
 		return nil
 	}
 	tr := newTranscript(path, format)
+	tr.ordinary = ordinary
+	tr.setTurnCwd(cwd)
 	cache[ck] = tr
 	return tr
 }
@@ -662,6 +830,9 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 		format = "claude"
 	}
 	if sessKind == "path" {
+		if format == "codex" {
+			return codexRollout(strings.TrimSuffix(value, codexZstSuffix)), format
+		}
 		if isFile(value) {
 			return value, format
 		}
@@ -672,31 +843,19 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	}
 	switch kind {
 	case "claude":
-		if value == "" {
-			return "", ""
-		}
-		root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
-		if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
-			return m[0], "claude"
-		}
+		return claudeSessionLog(claudeRoot(s.home), value), format
 	case "codex":
-		if value == "" {
-			return "", ""
-		}
-		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl")); len(m) > 0 {
-			return m[len(m)-1], "codex"
-		}
+		return codexSessionLogInRoots(s.codexRoots(), value), format
 	case "agy":
-		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if value != "" {
-			for _, b := range []string{brain, filepath.Join(s.home, ".gemini", "antigravity", "brain")} {
-				if p := filepath.Join(b, value, ".system_generated", "logs", "transcript.jsonl"); isFile(p) {
-					return p, "agy"
-				}
-			}
+			return s.agyLog(value), "agy"
 		}
-		return s.guessAgy(brain, pane, cwd), "agy"
+		if pane != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			path, _ := s.agyPaneSession(ctx, pane, cwd, "", "")
+			return path, "agy"
+		}
 	}
 	return "", ""
 }
@@ -711,24 +870,188 @@ type Choice struct {
 	Text    string   `json:"text,omitempty"`
 	Desc    string   `json:"desc,omitempty"` // a line under the option that explains it
 	Current bool     `json:"current,omitempty"`
+	Family  string   `json:"family,omitempty"` // Collie-managed grant; submit this choice as allow-once
 }
 
 type Approval struct {
-	Title    string   `json:"title"`
-	Question string   `json:"question"`
-	Choices  []Choice `json:"choices"`
-	Hint     string   `json:"hint,omitempty"`
-	Screen   string   `json:"screen"`
-	after    int      // lines of other text below the menu
+	Title           string        `json:"title"`
+	Question        string        `json:"question"`
+	Choices         []Choice      `json:"choices"`
+	Hint            string        `json:"hint,omitempty"`
+	Screen          string        `json:"screen"`
+	Mark            *approvalMark `json:"mark,omitempty"`
+	Origin          *Quote        `json:"origin,omitempty"`
+	CommandBoundary string        `json:"command_boundary,omitempty"`
+	after           int           // lines of other text below the menu
+	cursors         int           // options marked with a selection cursor
+	width           int           // widest line on the captured screen, in terminal cells
+	// idleBelow: the input box is under the menu, so the agent printed it.
+	idleBelow bool
 }
 
 var (
-	numberedRe = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.{1,90}?)\s*$`)
-	cursorRe   = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,90}?)\s*$`)
-	hintRe     = regexp.MustCompile(`(?i)(enter|esc|↑|↓|tab)\b.*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend)`)
-	frameRe    = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
-	ruleRe     = regexp.MustCompile(`[─━═]{12,}`)
+	// A numbered option can be as long as the line: Codex's update prompt
+	// spells out the install command. The numbering rules in parseApproval
+	// and screenAsks tell a menu from a printed list, not the length.
+	numberedRe            = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.+?)\s*$`)
+	cursorRe              = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,90}?)\s*$`)
+	hintRe                = regexp.MustCompile(`(?i)((enter|esc|tab)\b|↑|↓).*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)`)
+	idleRe                = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$|\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b`)
+	frameRe               = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
+	ruleRe                = regexp.MustCompile(`[─━═]{12,}`)
+	titledRuleEdgeRe      = regexp.MustCompile(`^\s*[╭┌├]?[─━═]+\s*(.+?)\s*[─━═]+[╮┐┤]?\s*$`)
+	titledRuleLeftRe      = regexp.MustCompile(`^\s*[╭┌├]?[─━═]{12,}\s+(\S.*)$`)
+	titledRuleRightRe     = regexp.MustCompile(`^\s*([^\s●⏺•○⎿❯›>$#/*\-][^(\[="'{}\n]{0,48}?)\s+[─━═]{12,}[╮┐┤]?\s*$`)
+	approvalTabLineRe     = regexp.MustCompile(`^\s*(?:(?:←\s*)?[☐☒]\s|←\s*✔\s|✔\s+Submit(?:\s|$)|✔\s+.*[☐☒✔]\s)`)
+	approvalToolLeadRe    = regexp.MustCompile(`^\s*[●⏺]\s+(?:[A-Z][A-Za-z0-9 _.-]{0,40}\(|(?:Stop\s+Task|Monitor|Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Called|Fetched|Checked|Bash|Task|Agent|Skill|Grep|Glob|Edit|Write|WebFetch|WebSearch|NotebookEdit|TodoWrite|Subagent)\b)`)
+	approvalToolSummaryRe = regexp.MustCompile(`(?i)^\s*(?:[●⏺•]\s+)?(?:Read|Explored|Edited|Wrote|Created|Deleted|Ran|Searched|Listed|Updated|Checked|Fetched)\s+\d+\s+(?:files?|commands?|matches?|patterns?|lines?|tools?|tasks?|searches?)\b`)
+	approvalToolExpandRe  = regexp.MustCompile(`(?i)\(ctrl\+o\s+to\s+expand\)\s*$`)
+	approvalToolResultRe  = regexp.MustCompile(`^\s*⎿`)
+	// approvalRunningBarRe matches Antigravity's live run footer. It combines
+	// "esc to cancel" with the running subagent count; a real dialog hint never
+	// reports subagents, so the bar must not populate Approval.Hint.
+	approvalRunningBarRe = regexp.MustCompile(`(?i)subagent\(s\)|\d+\s+subagents?\b`)
 )
+
+type approvalRule struct {
+	idx   int
+	title string
+}
+
+func approvalRuleTitle(line string) (string, bool) {
+	count := 0
+	for _, r := range line {
+		if r == '─' || r == '━' || r == '═' {
+			count++
+		}
+	}
+	if count < 12 {
+		return "", false
+	}
+	for _, re := range []*regexp.Regexp{titledRuleEdgeRe, titledRuleLeftRe, titledRuleRightRe} {
+		m := re.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		title := strings.TrimSpace(strings.Trim(m[1], "─━═╭╮╰╯┌┐└┘├┤│┃ "))
+		if title != "" && cells(title) <= 80 {
+			return title, true
+		}
+	}
+	return "", false
+}
+
+func approvalIndent(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " "))
+}
+
+func isApprovalToolOutputLine(line string) bool {
+	return approvalToolResultRe.MatchString(line) ||
+		approvalToolLeadRe.MatchString(line) ||
+		approvalToolSummaryRe.MatchString(line) ||
+		approvalToolExpandRe.MatchString(line)
+}
+
+// approvalQuestion keeps the current dialog bounded by its nearest upper rule.
+// Rules inside or below the options are never candidates for that boundary.
+func approvalQuestion(lines []string, rules []approvalRule, limit int) string {
+	limit = max(0, min(limit, len(lines)))
+	from := max(0, limit-18)
+	ruleTitle := ""
+	for i := len(rules) - 1; i >= 0; i-- {
+		rule := rules[i]
+		if rule.idx > limit {
+			continue
+		}
+		if limit-rule.idx > 48 {
+			break
+		}
+		// A titleless separator or box edge with no text between it and the
+		// options is the dialog's lower edge: the question lies above it. Skip
+		// it and keep looking for the real upper boundary instead of returning
+		// an empty question.
+		if rule.title == "" && len(trimBlank(lines[rule.idx:limit])) == 0 {
+			continue
+		}
+		from = rule.idx
+		ruleTitle = rule.title
+		break
+	}
+
+	foundBoundary := false
+	for i := limit - 1; i >= from; i-- {
+		if strings.TrimSpace(lines[i]) == "• Queued follow-up inputs" {
+			from = i + 1
+			ruleTitle = ""
+			foundBoundary = true
+			break
+		}
+	}
+	if !foundBoundary {
+		for i := limit - 1; i >= from; i-- {
+			if !approvalTabLineRe.MatchString(lines[i]) {
+				continue
+			}
+			tabStart := i
+			for tabStart > from && approvalTabLineRe.MatchString(lines[tabStart-1]) {
+				tabStart--
+			}
+			if tabStart > from {
+				from = tabStart
+				ruleTitle = ""
+			}
+			foundBoundary = true
+			break
+		}
+	}
+	if !foundBoundary && ruleTitle == "" {
+		for i := limit - 1; i >= from; i-- {
+			if !isApprovalToolOutputLine(lines[i]) {
+				continue
+			}
+			cut := i + 1
+			if approvalToolResultRe.MatchString(lines[i]) {
+				resultIndent := approvalIndent(lines[i])
+				for cut < limit && strings.TrimSpace(lines[cut]) != "" &&
+					!approvalTabLineRe.MatchString(lines[cut]) &&
+					!strings.HasSuffix(strings.TrimSpace(lines[cut]), "?") &&
+					!strings.HasSuffix(strings.TrimSpace(lines[cut]), "？") &&
+					approvalIndent(lines[cut]) > resultIndent &&
+					len(trimBlank(lines[cut+1:limit])) > 0 {
+					cut++
+				}
+			}
+			if len(trimBlank(lines[cut:limit])) > 0 {
+				from = cut
+				ruleTitle = ""
+			}
+			break
+		}
+	}
+
+	body := trimBlank(lines[from:limit])
+	if ruleTitle == "" {
+		return strings.Join(body, "\n")
+	}
+	if len(body) == 0 {
+		return ruleTitle
+	}
+	if strings.EqualFold(strings.TrimSpace(body[0]), ruleTitle) || approvalTabLineRe.MatchString(body[0]) {
+		return strings.Join(body, "\n")
+	}
+	minIndent := -1
+	for _, line := range body {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := approvalIndent(line)
+		if minIndent < 0 || indent < minIndent {
+			minIndent = indent
+		}
+	}
+	body = append([]string{strings.Repeat(" ", max(0, minIndent)) + ruleTitle, ""}, body...)
+	return strings.Join(body, "\n")
+}
 
 // moveKeys builds the arrow+Enter keystrokes from cur to target idx.
 func moveKeys(cur, idx int) []string {
@@ -751,14 +1074,22 @@ func parseApproval(screen string) Approval {
 	// Blank and frame lines become paragraph breaks (""), so the card can
 	// reflow the dialog's text; a long rule marks where the dialog begins.
 	var lines []string
-	top, width := 0, 0
+	var rules []approvalRule
+	width := 0
 	for _, l := range strings.Split(screen, "\n") {
 		width = max(width, cells(strings.TrimRight(l, " ")))
 		l = strings.TrimRight(strings.Trim(strings.TrimRight(l, " "), "│┃"), " ")
 		if frameRe.MatchString(l) {
 			if ruleRe.MatchString(l) {
-				top = len(lines)
+				rules = append(rules, approvalRule{idx: len(lines)})
 			}
+			if len(lines) > 0 && lines[len(lines)-1] != "" {
+				lines = append(lines, "")
+			}
+			continue
+		}
+		if title, ok := approvalRuleTitle(l); ok {
+			rules = append(rules, approvalRule{idx: len(lines), title: title})
 			if len(lines) > 0 && lines[len(lines)-1] != "" {
 				lines = append(lines, "")
 			}
@@ -766,16 +1097,19 @@ func parseApproval(screen string) Approval {
 		}
 		lines = append(lines, l)
 	}
-	a := Approval{Screen: strings.Join(tailSlice(lines, 18), "\n")}
+	a := Approval{Screen: strings.Join(tailSlice(lines, 18), "\n"), width: width}
 
 	// Find the menu block: the last run of numbered or cursor-style options.
+	// Tool/subagent status rows (e.g. Antigravity's "● Agent(...)" lines) can
+	// carry the same ● cursor glyph and must never anchor a menu.
 	end := -1
 	for i := len(lines) - 1; i >= 0; i-- {
-		if numberedRe.MatchString(lines[i]) || cursorRe.MatchString(lines[i]) {
+		if (numberedRe.MatchString(lines[i]) || cursorRe.MatchString(lines[i])) &&
+			!isApprovalToolOutputLine(lines[i]) {
 			end = i
 			break
 		}
-		if hintRe.MatchString(lines[i]) && a.Hint == "" {
+		if hintRe.MatchString(lines[i]) && a.Hint == "" && !approvalRunningBarRe.MatchString(lines[i]) {
 			a.Hint = strings.TrimSpace(lines[i])
 		}
 	}
@@ -785,9 +1119,16 @@ func parseApproval(screen string) Approval {
 	}
 	start := end
 	numbered := numberedRe.MatchString(lines[end])
-	// A narrow pane wraps long options onto deeper-indented lines.
-	wrapped := func(l string) bool {
-		return strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " ")) >= 4 && !numberedRe.MatchString(l)
+	wrapped := func(i int) bool {
+		line := lines[i]
+		words := strings.Fields(line)
+		if len(words) == 0 || numberedRe.MatchString(line) {
+			return false
+		}
+		// Some terminals wrap options flush left. A word that would not
+		// have fit on the preceding line can continue the option there.
+		return approvalIndent(line) >= 4 ||
+			i > 0 && lines[i-1] != "" && cells(lines[i-1])+1+cells(words[0]) > width
 	}
 	digit := func(l string) int {
 		if m := numberedRe.FindStringSubmatch(l); m != nil {
@@ -798,10 +1139,17 @@ func parseApproval(screen string) Approval {
 	first := digit(lines[end]) // the lowest option number found so far
 	for start > 0 {
 		prev := lines[start-1]
-		if numbered && (numberedRe.MatchString(prev) || wrapped(prev)) {
-			if d := digit(prev); d >= 0 {
+		// Options count down by one; a wrapped line above option 1 is the
+		// question, and a gap in the numbers is a different list.
+		if numbered && numberedRe.MatchString(prev) {
+			if d := digit(prev); d == first-1 {
 				first = d
+				start--
+				continue
 			}
+			break
+		}
+		if numbered && first > 1 && wrapped(start-1) {
 			start--
 			continue
 		}
@@ -810,7 +1158,7 @@ func parseApproval(screen string) Approval {
 		// numbers carry on across the break.
 		if numbered && prev == "" && start >= 2 {
 			j := start - 2
-			for j > 0 && wrapped(lines[j]) {
+			for j > 0 && wrapped(j) {
 				j--
 			}
 			if d := digit(lines[j]); d >= 0 && d == first-1 {
@@ -818,8 +1166,10 @@ func parseApproval(screen string) Approval {
 				continue
 			}
 		}
-		// cursor menus: siblings are indented plain lines next to the ❯ line
-		if !numbered && strings.TrimSpace(prev) != "" && (cursorRe.MatchString(prev) || strings.HasPrefix(prev, "  ")) &&
+		// cursor menus: siblings are indented plain lines next to the ❯ line.
+		// Tool/subagent rows are status output, not sibling options.
+		if !numbered && strings.TrimSpace(prev) != "" && !isApprovalToolOutputLine(prev) &&
+			(cursorRe.MatchString(prev) || strings.HasPrefix(prev, "  ")) &&
 			len(strings.TrimSpace(prev)) <= 90 && !strings.HasSuffix(strings.TrimSpace(prev), "?") && !strings.HasSuffix(strings.TrimSpace(prev), "？") {
 			start--
 			continue
@@ -829,12 +1179,19 @@ func parseApproval(screen string) Approval {
 	for numbered && start < end && !numberedRe.MatchString(lines[start]) {
 		start++
 	}
-	// Cursor menus may continue below the ❯ line.
+	// Cursor menus may continue below the ❯ line. Tool/subagent status rows
+	// terminate the menu instead of becoming extra choices.
 	for !numbered && end+1 < len(lines) && strings.HasPrefix(lines[end+1], "  ") && strings.TrimSpace(lines[end+1]) != "" &&
-		!hintRe.MatchString(lines[end+1]) {
+		!hintRe.MatchString(lines[end+1]) && !idleRe.MatchString(lines[end+1]) &&
+		!isApprovalToolOutputLine(lines[end+1]) {
 		end++
 	}
+	multiSelect := false
 	for _, l := range lines[end+1:] {
+		multiSelect = multiSelect || strings.Contains(l, " · space Toggle · ")
+		if idleRe.MatchString(l) {
+			a.idleBelow = true
+		}
 		if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) {
 			a.after++
 		}
@@ -843,15 +1200,16 @@ func parseApproval(screen string) Approval {
 	cur := -1
 	opts := lines[start : end+1]
 	for i, l := range opts {
-		if t := strings.TrimSpace(l); t != "" && (cursorRe.MatchString(l) || strings.ContainsAny(t[:1], "❯›>▸●➜→")) {
+		if m := numberedRe.FindStringSubmatch(l); cursorRe.MatchString(l) || numbered && m != nil && m[1] != "" {
 			cur = i
+			a.cursors++
 		}
 	}
 	for i, l := range opts {
 		if numbered {
 			m := numberedRe.FindStringSubmatch(l)
 			if m == nil {
-				if n := len(a.Choices); n > 0 && wrapped(l) {
+				if n := len(a.Choices); n > 0 && wrapped(start+i) {
 					// The terminal wraps a line only when the next word does
 					// not fit; a line that would have fit explains the option.
 					c, t := &a.Choices[n-1], strings.TrimSpace(l)
@@ -892,21 +1250,18 @@ func parseApproval(screen string) Approval {
 		}
 		if curChoice >= 0 {
 			for i := range a.Choices {
-				a.Choices[i].Keys = moveKeys(curChoice, i)
+				c := &a.Choices[i]
+				c.Keys = moveKeys(curChoice, i)
+				if multiSelect {
+					agyCheckboxChoice(c)
+				}
 			}
 		}
 	}
 	if len(a.Choices) < 2 || len(a.Choices) > 9 {
 		a.Choices = nil
 	}
-	from := start - 18
-	if top > from && top < start {
-		from = top
-	}
-	if from < 0 {
-		from = 0
-	}
-	a.Question = strings.Join(trimBlank(lines[from:start]), "\n")
+	a.Question = approvalQuestion(lines, rules, start)
 	return a
 }
 
@@ -1018,6 +1373,8 @@ func splitCounters(l string) (string, string) {
 
 // ---------------------------------------------------------------- streaming
 
+const paneChatRoute = "GET /api/panes/{id}/chat"
+
 // streamChat wraps an agent terminal as a conversation: structured messages
 // from the agent's own transcript, plus a live card with what the terminal is
 // showing right now (progress, or the question it is blocked on).
@@ -1029,16 +1386,35 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 	}
 	cache := map[string]*transcript{}
 	var (
-		tr                *transcript
-		lastLive, lastLog string
-		lastMeta          string
-		beat              = time.Now()
-		ms                msgSync
+		tr                       *transcript
+		lastLive                 []byte
+		lastLog, lastMeta        string
+		startupText, lastStartup string
+		lastAsk                  *Approval
+		lastAskSig               string
+		askMisses                int
+		queuedAgy                []string
+		beat                     = time.Now()
+		ms                       msgSync
+		woke                     time.Time
+		routerPane               bool
 	)
+	wake, unsubscribe := s.wakes.subscribe(id)
+	defer unsubscribe()
 	send := func(ev string, v any) bool {
 		b, _ := json.Marshal(v)
 		beat = time.Now()
 		return sse.send(ev, b) == nil
+	}
+	// next keeps the connection alive and waits for the next round.
+	next := func() bool {
+		if time.Since(beat) > 15*time.Second {
+			if err := sse.comment(); err != nil {
+				return false
+			}
+			beat = time.Now()
+		}
+		return pollAfter(r.Context().Done(), wake, pollRates{normal: 700 * time.Millisecond, quick: 100 * time.Millisecond}, &woke)
 	}
 	for {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -1047,29 +1423,51 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		}
 		err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
 		kind, status := "", "shell"
+		cwd := deref(info.Agent.Cwd)
 		if err == nil && info.Agent.Agent != nil {
 			kind, status = *info.Agent.Agent, info.Agent.Status
 			// herdr says "idle" while a startup dialog is up (Codex's hooks
 			// review, a folder trust); the header already shows it as needing
 			// you, and the card with its choices belongs here too.
-			if status == "idle" && s.herdr.idleButAsking(ctx, id) {
+			if kind == "" && status == "idle" && s.herdr.idleButAsking(ctx, id) {
 				status = "blocked"
 			}
 		} else if err != nil {
-			if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
+			// No agent here (a shell, one still starting), or no answer at
+			// all: the latter is tried again, not shown as a shell.
+			e := err
+			if notFound(err) {
+				var pane Pane
+				pane, e = s.herdr.Pane(ctx, id)
+				cwd = deref(pane.Cwd)
+			}
+			if notFound(e) {
 				cancel()
 				send("gone", map[string]any{"error": e.Error()})
 				return
 			}
-		}
-
-		if err == nil && kind != "" {
-			if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
-				tr, lastLog = next, ""
-				if !send("reset", map[string]any{}) {
-					cancel()
+			if e != nil {
+				cancel()
+				if !next() {
 					return
 				}
+				continue
+			}
+		}
+
+		routerPane = routerPane || s.isWorkbenchRouterDir(cwd)
+		private := s.privateWorkbenchPane(id)
+		needBoundary := routerPane || cwd == "" && (s.node || s.sup != nil)
+		var nextTr *transcript
+		if err == nil && kind != "" {
+			nextTr = s.transcriptFor(id, id, info.Agent, cache)
+		}
+		if nextTr != tr {
+			tr, lastLog, queuedAgy = nextTr, "", nil
+			startupText, lastStartup = "", ""
+			if !send("reset", map[string]any{}) {
+				cancel()
+				return
 			}
 		}
 		meta := kind + "|" + status + "|" + boolStr(tr != nil)
@@ -1082,53 +1480,120 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		}
 		if tr != nil {
 			if lastLog == "" {
-				tr.openTail()
-				ms = msgSync{}
+				if err := tr.load(r.Context(), sse.replayProgress, true); err != nil && compressedCodex(tr.path, tr.format) {
+					cancel()
+					send("load-error", map[string]string{"error": "读取 Codex 会话失败"})
+					return
+				}
+				ms = msgSync{tailDelta: r.URL.Query().Get("patch") == "append"}
 			}
-			if tr.update() || lastLog == "" {
+			if lastLog == "" || tr.update() {
 				lastLog = "-"
 				if p := ms.patch(tr); p != nil && !send("patch", p) {
 					cancel()
 					return
 				}
 			}
-		} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
-			// No transcript (plain shell, unknown agent): fall back to the terminal log.
-			lastLog = res.Text
-			if !send("log", map[string]any{"text": res.Text}) {
-				cancel()
-				return
+		}
+		if !private && (tr == nil || len(tr.view()) == 0) {
+			// Before the first transcript message, explain a missing conversation
+			// with a diagnostic event that contains only the issue category.
+			if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil {
+				if tr == nil && res.Text != lastLog {
+					lastLog = res.Text
+					if !s.privateWorkbenchScrollback(ctx, id) && !send("log", map[string]any{"text": res.Text}) {
+						cancel()
+						return
+					}
+				}
+				if res.Text != startupText {
+					startupText = res.Text
+					if kind := startupIssue(res.Text); kind != lastStartup {
+						lastStartup = kind
+						if !send("startup", map[string]string{"kind": kind}) {
+							cancel()
+							return
+						}
+					}
+				}
 			}
 		}
 
 		// Live card: progress while working, the question while blocked.
 		live := map[string]any{"status": status}
-		if status == "working" || status == "blocked" {
-			if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-				if status == "blocked" {
-					live["approval"] = parseApproval(res.Text)
+		// Wait for evidence of a public Router turn before showing terminal details.
+		publicLive := !private && (tr == nil || !tr.wbTurn) && (!needBoundary || tr != nil && tr.wbBoundary)
+		if !publicLive {
+			lastAsk, lastAskSig, askMisses, queuedAgy = nil, "", 0, nil
+		} else if status == "blocked" {
+			// A read that fails (a slow link to the node) keeps the card on
+			// screen: dropping it would take it away and bring it back.
+			if text, e := s.herdr.ReadAsk(ctx, id); e == nil {
+				if externalKinds[kind] == "agy" {
+					queuedAgy = agyQueuePreview(text)
+				}
+				a, asking := visibleApproval(text)
+				if asking {
+					sig := askSig(a)
+					a = s.presentApproval(a, id)
+					lastAsk, lastAskSig, askMisses = &a, sig, 0
+				} else if _, left := screenLeftDialog(kind, text); left {
+					askMisses++
+					if lastAsk == nil || askMisses >= blockedClearSamples {
+						lastAsk, lastAskSig = nil, ""
+					}
+				} else if lastAsk != nil && lastAskSig != "" && askMisses == 0 {
+					askMisses = 1
 				} else {
-					live["tail"], live["meta"] = activityLine(res.Text)
+					lastAsk, lastAskSig, askMisses = &a, "", 0
+				}
+			}
+			if lastAsk != nil {
+				live["approval"] = lastAsk
+				live["approval_sig"] = lastAskSig
+			}
+		} else {
+			lastAsk, lastAskSig, askMisses = nil, "", 0
+			if status == "working" || externalKinds[kind] == "agy" && len(queuedAgy) != 0 {
+				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					if status == "working" {
+						live["tail"], live["meta"] = activityLine(res.Text)
+					}
+					if externalKinds[kind] == "agy" {
+						queuedAgy = agyQueuePreview(res.Text)
+					}
 				}
 			}
 		}
-		cancel()
-		if b, _ := json.Marshal(live); string(b) != lastLive {
-			lastLive = string(b)
-			if sse.send("live", b) != nil {
-				return
+		if publicLive {
+			var queued []string
+			switch externalKinds[kind] {
+			case "agy":
+				queued = queuedAgy
+			case "claude":
+				if tr != nil && (status == "working" || status == "blocked") {
+					queued = tr.claudeQueuePreview()
+				}
 			}
+			if len(queued) != 0 {
+				live["queued"] = queued
+			}
+		}
+		cancel()
+		if !private && s.privateWorkbenchPane(id) {
+			live = map[string]any{"status": status}
+			lastAsk = nil
+		}
+		sent, err := sse.sendChangedJSON("live", live, &lastLive)
+		if err != nil {
+			return
+		}
+		if sent {
 			beat = time.Now()
 		}
 
-		if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
-		}
-		select {
-		case <-r.Context().Done():
+		if !next() {
 			return
-		case <-time.After(700 * time.Millisecond):
 		}
 	}
 }
@@ -1140,6 +1605,17 @@ func boolStr(b bool) string {
 	return "0"
 }
 
+func latestAssistant(msgs []*Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if m := msgs[i]; m.Kind == "assistant" && m.Text != "" && !m.Error {
+			return m.Text
+		}
+	}
+	return ""
+}
+
+const paneLastRoute = "GET /api/panes/{id}/last"
+
 // lastMessage returns the agent's latest reply (or its screen), for the hub's
 // worker summaries.
 func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
@@ -1147,38 +1623,107 @@ func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 	var info struct {
 		Agent agentDetail `json:"agent"`
 	}
+	trigger := r.URL.Query().Get("trigger")
+	screen := trigger == "" && r.URL.Query().Get("screen") != "0" && !s.privateWorkbenchPane(id)
+	var cwd string
+	knownPublic := false
 	if s.herdr.Call(r.Context(), "agent.get", map[string]any{"target": id}, &info) == nil {
+		cwd = deref(info.Agent.Cwd)
+		if info.Agent.Session == nil {
+			if sess := strings.TrimSpace(r.URL.Query().Get("session")); sess != "" {
+				info.Agent.Session = &agentSession{Kind: "id", Value: sess}
+			}
+		}
 		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
-			tr.update()
-			msgs := tr.view()
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Kind == "assistant" {
-					writeJSON(w, 200, map[string]any{"text": msgs[i].Text})
+			loadErr := tr.load(r.Context(), nil, false)
+			if loadErr != nil {
+				log.Printf("collie: read latest message: %v", loadErr)
+				if !screen {
+					writeJSON(w, http.StatusBadGateway, map[string]any{
+						"error": "transcript_read_failed",
+					})
 					return
 				}
 			}
+			text, noReply := "", false
+			if trigger != "" {
+				text, noReply = tr.replyStateForTrigger(trigger)
+			} else {
+				page, _ := tr.publicPage()
+				text = latestAssistant(page.Messages)
+			}
+			if text != "" {
+				out := map[string]any{"text": text}
+				if trigger != "" {
+					out["trigger"] = trigger
+				}
+				writeJSON(w, 200, out)
+				return
+			}
+			if noReply && loadErr == nil {
+				writeJSON(w, 200, map[string]any{"trigger": trigger, "no_reply": true})
+				return
+			}
+			if tr.wbTurn {
+				writeJSON(w, 404, map[string]any{"error": "no transcript"})
+				return
+			}
+			knownPublic = tr.wbBoundary
 		}
 	}
-	if res, err := s.herdr.Read(r.Context(), id, "detection", "text", 0); err == nil {
+	if !screen {
+		writeJSON(w, 404, map[string]any{"error": "no transcript"})
+		return
+	}
+	if cwd == "" {
+		pane, err := s.herdr.Pane(r.Context(), id)
+		if err != nil {
+			writeJSON(w, 404, map[string]any{"error": "pane not found"})
+			return
+		}
+		cwd = deref(pane.Cwd)
+	}
+	if !knownPublic && (s.isWorkbenchRouterDir(cwd) || cwd == "" && (s.node || s.sup != nil)) {
+		writeJSON(w, 404, map[string]any{"error": "no transcript"})
+		return
+	}
+	if res, err := s.herdr.Read(r.Context(), id, "detection", "text", 0); err == nil && !s.privateWorkbenchScrollback(r.Context(), id) {
+		if s.node {
+			w.Header().Set(nodeTerminalFallbackHeader, "1")
+		}
 		writeJSON(w, 200, map[string]any{"text": tailLines(res.Text, 14)})
 		return
 	}
 	writeJSON(w, 404, map[string]any{"error": "pane not found"})
 }
 
+const paneAskRoute = "GET /api/panes/{id}/ask"
+
 // paneAsk: the dialog a pane is showing, if any, so it can be answered from
 // Collie's conversation without opening the pane.
 func (s *Server) paneAsk(w http.ResponseWriter, r *http.Request) {
-	res, err := s.herdr.Read(r.Context(), r.PathValue("id"), "detection", "text", 0)
+	id := r.PathValue("id")
+	if s.privateWorkbenchPane(id) {
+		writeJSON(w, 200, map[string]any{"asking": false})
+		return
+	}
+	text, err := s.herdr.ReadAsk(r.Context(), id)
+	if s.privateWorkbenchPane(id) {
+		writeJSON(w, 200, map[string]any{"asking": false})
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if !screenAsks(res.Text) {
+	a, asking := visibleApproval(text)
+	if !asking {
 		writeJSON(w, 200, map[string]any{"asking": false})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"asking": true, "approval": parseApproval(res.Text)})
+	sig := askSig(a)
+	a = s.presentApproval(a, id)
+	writeJSON(w, 200, map[string]any{"asking": true, "approval": a, "sig": sig})
 }
 
 // askOf turns a question to the human into an ask item: Claude's
@@ -1241,7 +1786,7 @@ func askOf(name string, raw json.RawMessage) *Message {
 func promptText(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return unwrapPastedContent(s)
 	}
 	var blocks []struct {
 		Type   string      `json:"type"`
@@ -1253,8 +1798,8 @@ func promptText(raw json.RawMessage) string {
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
-			if !noise(b.Text) {
-				out = append(out, b.Text)
+			if text := unwrapPastedContent(b.Text); !noise(text) {
+				out = append(out, text)
 			}
 		case "image":
 			out = append(out, imageToken(b.Source))

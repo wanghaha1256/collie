@@ -1,18 +1,14 @@
 package collie
 
 import (
-	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,11 +16,20 @@ import (
 
 func (s *Server) superRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
+	s.leaderRoutes(mux)
 	api("GET /api/super", s.superSnapshot)
-	api("GET /api/super/events", s.superEvents)
+	api("GET /api/super/read", s.superRead)
+	api("POST /api/super/read", s.superRead)
 	api("POST /api/super/say", s.superSay)
+	api("POST /api/super/feedback", s.superFeedback)
+	api("POST /api/super/typing", s.superTyping)
+	api("POST /api/super/receipts", s.superReceiptAction)
 	api("POST /api/super/reply", s.superReply)
+	api("POST /api/super/reply-files", s.stageReplyFile)
 	api("POST /api/super/dismiss", s.superDismiss)
+	api("POST /api/super/clear-pending", s.superClearPending)
+	api("POST /api/super/unmute-ask", s.superUnmuteAsk)
+	api("POST /api/super/restore-pending", s.superRestorePending)
 	api("POST /api/super/pin", s.superPin)
 	api("POST /api/super/spawn", s.superSpawn)
 	api("POST /api/super/send", s.superSend)
@@ -32,666 +37,64 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/subscribe", s.superSubscribe)
 	api("POST /api/super/stop", s.superStop)
 	api("POST /api/super/answer", s.superAnswer)
+	api("GET /api/super/decision", s.superDecision)
+	api("POST /api/super/decide", s.superDecide)
+	api("POST /api/super/decided", s.superDecided)
+	api("POST /api/super/auto-pick/cancel", s.superCancelAutoPick)
+	api("POST /api/super/auto-pick/correct", s.superCorrectAutoPick)
+	api("GET /api/super/auto-picks", s.superAutoPickReceipts)
+	api("GET /api/super/attention-summary", s.superAttentionSummary)
+	api("GET /api/super/activity-logs", s.superActivityLogs)
+	api("POST /api/super/resource-alert/mute", s.superMuteResourceAlert)
 	api("GET /api/super/show/{id}", s.superShow)
+	api("GET /api/super/worker/{name}", s.superWorkerDetail)
 	api("GET /api/super/list", s.superList)
+	api("GET /api/super/worktrees", s.superWorktreesList)
+	api("POST /api/super/worktrees/prune", s.superWorktreesPrune)
+	api("GET /api/super/task", s.superTaskList)
+	api("GET /api/super/tasks/completed", s.superCompletedTasks)
+	api("POST /api/super/task", s.superTask)
+	api("POST /api/super/task/remind", s.superTaskRemind)
+	api("GET /api/super/task/delivery", s.superTaskDelivery)
+	api("POST /api/super/task/delivery", s.superTaskDelivery)
+	api("GET /api/super/task/delivery/diff", s.superTaskDeliveryDiff)
 	api("GET /api/super/triggers", s.superTriggers)
+	api("POST "+threadDeletePath, s.superDeleteThreads)
 	api("GET /api/super/timers", s.superTimers)
 	api("POST /api/super/timers", s.superAddTimer)
+	api("POST /api/super/timers/{id}", s.superUpdateTimer)
 	api("POST /api/super/timers/{id}/delete", s.superDeleteTimer)
+	api("GET /api/super/watches", s.superWatches)
+	api("GET /api/super/watches/{id}/hits", s.superWatchHits)
+	api("POST /api/super/watches", s.superAddWatch)
+	api("POST /api/super/watches/{id}", s.superUpdateWatch)
+	api("POST /api/super/watches/{id}/delete", s.superDeleteWatch)
 	api("GET /api/super/settings", s.superSettings)
 	api("POST /api/super/settings", s.superSaveSettings)
+	api("GET /api/super/command-families", s.superCommandFamilies)
+	api("POST /api/super/command-families/delete", s.superCommandFamilyDelete)
+	api("GET /api/super/prompt-history", s.superPromptHistoryGet)
+	api("POST /api/super/prompt-history", s.superPromptHistorySave)
+	api("GET /api/super/aliases", s.superAliases)
 	api("POST /api/super/seen", s.superSeen)
 	api("GET /api/super/lark", s.superLark)
 	api("GET /api/super/earlier", s.superEarlier)
-	api("GET /api/super/search", s.superSearch)
+	api("GET /api/super/topic", s.superTopic)
+	api("POST /api/super/topic/close", s.superTopicClose)
+	api("POST /api/super/topic/reopen", s.superTopicReopen)
+	api("POST /api/super/topic/undo-close", s.superTopicUndoClose)
+	mux.HandleFunc("GET /api/super/search", s.superSearchAuth)
 	api("GET /api/super/memory", s.superMemory)
+	api("GET /api/super/memory/search", s.superMemorySearch)
 	api("POST /api/super/memory", s.superSaveMemory)
+	api("POST /api/super/memory/delete", s.superDeleteMemory)
 	api("POST /api/super/dream", s.superDream)
 	api("POST /api/super/router/restart", s.superRestartRouter)
+	api("POST /api/super/router/restart-with-handover", s.superRestartWithHandover)
+	api("POST /api/super/router/switch-agent", s.superSwitchAgent)
 	mux.HandleFunc("POST /hooks/{source}", s.webhook)
-}
-
-// ---------------------------------------------------------------- snapshot
-
-type routerView struct {
-	Alive  bool   `json:"alive"`
-	Status string `json:"status"`
-	PaneID string `json:"pane_id,omitempty"`
-	Kind   string `json:"kind"`
-	// How full its context is (percent), and when it rotates to a fresh session.
-	Context  int  `json:"context,omitempty"`
-	RotateAt int  `json:"rotate_at"`
-	Handover bool `json:"handover,omitempty"`
-	Dreaming bool `json:"dreaming,omitempty"`
-	// It has already replied this turn, and is only wrapping up (memory…).
-	Replied bool `json:"replied,omitempty"`
-	// The model and effort it runs with ("" = the agent's own default), and
-	// whether the settings have changed since it started.
-	Model   string `json:"model,omitempty"`
-	Effort  string `json:"effort,omitempty"`
-	Pending bool   `json:"pending,omitempty"`
-}
-
-type superView struct {
-	Router  routerView `json:"router"`
-	Entries []*Entry   `json:"entries"`
-	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
-	// Pending: Collie's --opt and --check messages in chat:main still waiting on the human.
-	Pending []PendingItem `json:"pending"`
-	// Pinned: messages in chat:main manually pinned by the human until unpinned.
-	Pinned  []PinnedItem `json:"pinned"`
-	Workers []*Worker    `json:"workers"`
-	Queued  int          `json:"queued"`
-	// QueuedRouter: those waiting for Collie itself, not for a worker.
-	QueuedRouter int  `json:"queued_router"`
-	Paused       bool `json:"paused"`
-	// Follow: the next time Collie set itself to look at something again.
-	Follow *followView `json:"follow,omitempty"`
-}
-
-type followView struct {
-	Next     time.Time `json:"next"`
-	NextText string    `json:"next_text"` // what it will look at then
-}
-
-func (s *Server) superState(ctx context.Context) superView {
-	sp := s.sup
-	live, _ := sp.liveAgents(ctx)
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Status: "asleep"}, Paused: sp.st.Settings.Paused}
-	if a, ok := live[routerName]; ok {
-		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Kind: a.Kind}
-		if asked := sp.routerAskedAt; a.Status == "working" && !asked.IsZero() {
-			for i := len(sp.st.Entries) - 1; i >= 0 && !sp.st.Entries[i].At.Before(asked); i-- {
-				if r := sp.st.Entries[i].Role; r == "collie" || r == "user" {
-					v.Router.Replied = r == "collie" // unless the human has said more since
-					break
-				}
-			}
-		}
-	} else if sp.routerLaunching {
-		v.Router.Status = "starting"
-	}
-	v.Router.Context, v.Router.RotateAt, v.Router.Handover = sp.routerUsage.Pct(), sp.rotateAtLocked(), sp.handover != nil
-	v.Router.Dreaming = sp.dream != nil
-	st := sp.st.Settings
-	v.Router.Model, v.Router.Effort = st.RouterModel, st.RouterEffort
-	if run := sp.routerRunLocked(); run != nil && v.Router.Alive {
-		v.Router.Model, v.Router.Effort = run[0], run[1]
-		v.Router.Pending = *run != [2]string{st.RouterModel, st.RouterEffort} || kinds[v.Router.Kind] != kinds[st.RouterKind]
-	}
-	if sp.dream != nil {
-		v.Router.Status = "dreaming"
-	}
-	es := sp.st.Entries
-	if len(es) > 200 {
-		es = es[len(es)-200:]
-		v.Earlier = true
-	}
-	v.Entries = append([]*Entry{}, es...)
-	v.Pending = sp.pendingLocked(time.Now())
-	if v.Pending == nil {
-		v.Pending = []PendingItem{}
-	}
-	v.Pinned = sp.pinnedLocked()
-	if v.Pinned == nil {
-		v.Pinned = []PinnedItem{}
-	}
-	v.Workers = []*Worker{}
-	for _, w := range sp.st.Workers {
-		if !w.Ended || time.Since(w.CreatedAt) < 12*time.Hour {
-			cp := *w
-			v.Workers = append(v.Workers, &cp)
-		}
-	}
-	sort.Slice(v.Workers, func(i, j int) bool { return v.Workers[i].CreatedAt.After(v.Workers[j].CreatedAt) })
-	v.Follow = sp.followLocked()
-	for _, t := range sp.st.Triggers {
-		if t.Status == "queued" {
-			v.Queued++
-			if len(t.Targets) == 0 || slices.Contains(t.Targets, routerName) {
-				v.QueuedRouter++
-			}
-		}
-	}
-	return v
-}
-
-func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.superState(r.Context()))
-}
-
-func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
-	sse, ok := newSSE(w)
-	if !ok {
-		return
-	}
-	ch, done := s.sup.subscribe()
-	defer done()
-	var last string
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	beat := time.Now()
-	for {
-		b, _ := json.Marshal(s.superState(r.Context()))
-		if string(b) != last {
-			last = string(b)
-			if sse.send("super", b) != nil {
-				return
-			}
-			beat = time.Now()
-		} else if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-ch:
-		case <-tick.C:
-		}
-	}
-}
-
-// ---------------------------------------------------------------- conversation
-
-func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text    string `json:"text"`
-		Machine string `json:"machine"` // where to dispatch this time, "" = the default
-		Kind    string `json:"kind"`
-		Model   string `json:"model"`
-		Effort  string `json:"effort"`
-		Re      string `json:"re"` // a message of Collie's this answers
-	}
-	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
-		if strings.TrimSpace(body.Text) == "" {
-			writeJSON(w, 400, map[string]any{"error": "empty message"})
-		}
-		return
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	re := sp.collieQuoteLocked(body.Re)
-	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
-	// The composer's "派到" chip: a one-off choice the router should honour.
-	text := body.Text
-	if re != nil { // which of your messages they mean: Collie need not guess
-		text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
-	}
-	st := sp.st.Settings
-	var hint []string
-	if m := s.machineByName(body.Machine); m != "" || body.Machine == "local" {
-		if m != st.WorkerMachine {
-			name := "hub"
-			if m != "" {
-				name = m
-			}
-			hint = append(hint, "--machine "+name)
-		}
-	}
-	if body.Kind == "agy" { // the composer's name for it
-		body.Kind = "antigravity"
-	}
-	_, known := kinds[body.Kind]
-	if known && kinds[body.Kind] != kinds[st.WorkerKind] {
-		hint = append(hint, "--kind "+body.Kind)
-	}
-	// Model choices only differ from the defaults for the default kind.
-	defModel, defEffort := "", ""
-	if !known || kinds[body.Kind] == kinds[st.WorkerKind] {
-		defModel, defEffort = st.WorkerModel, st.WorkerEffort
-	}
-	if m := strings.TrimSpace(body.Model); m != "" && m != defModel && modelNameRe.MatchString(m) {
-		hint = append(hint, "--model "+m)
-	}
-	if e := strings.TrimSpace(body.Effort); e != "" && e != defEffort && modelNameRe.MatchString(e) {
-		hint = append(hint, "--effort "+e)
-	}
-	if len(hint) > 0 {
-		text += "\n\n[The human picked where this runs: spawn with " + strings.Join(hint, " ") + "]"
-	}
-	t := sp.ingestLocked("chat", mainThread, "you", text, "", "", e.ID)
-	sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"entry": e.ID, "trigger": t.ID})
-}
-
-func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text    string   `json:"text"`
-		Thread  string   `json:"thread"`
-		Re      string   `json:"re"`
-		Options []string `json:"options"`
-		Check   bool     `json:"check"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if strings.TrimSpace(body.Text) == "" {
-		writeJSON(w, 400, map[string]any{"error": "empty reply"})
-		return
-	}
-	e, warn := s.sup.Reply(body.Thread, body.Text, body.Re, body.Options, body.Check)
-	res := map[string]any{"ok": true, "entry": e.ID}
-	if warn != "" {
-		res["warning"] = warn
-	}
-	writeJSON(w, 200, res)
-}
-
-func (s *Server) superDismiss(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID string `json:"id"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	id := strings.TrimSpace(body.ID)
-	if id == "" {
-		writeJSON(w, 400, map[string]any{"error": "id is required"})
-		return
-	}
-	s.sup.Dismiss(id)
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ID     string `json:"id"`
-		Pinned bool   `json:"pinned"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	id := strings.TrimSpace(body.ID)
-	if id == "" {
-		writeJSON(w, 400, map[string]any{"error": "id is required"})
-		return
-	}
-	if err := s.sup.Pin(id, body.Pinned); err != nil {
-		writeJSON(w, 404, map[string]any{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "pinned": body.Pinned})
-}
-
-// replyLen is a reply's length as people read it: each Chinese/Japanese/Korean
-// character counts one, and so does each run of Latin text (a word).
-func replyLen(s string) int {
-	n, cjk := 0, 0
-	for _, f := range strings.Fields(s) {
-		ascii := true
-		for _, r := range f {
-			if r > 0x2E80 {
-				cjk++
-				ascii = false
-			}
-		}
-		if ascii {
-			n++
-		}
-	}
-	return n + cjk
-}
-
-// ---------------------------------------------------------------- workers
-
-func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Kind      string  `json:"kind"`
-		Cwd       string  `json:"cwd"`
-		Task      string  `json:"task"`
-		Thread    string  `json:"thread"`
-		Name      string  `json:"name"`
-		By        string  `json:"by"`
-		Machine   *string `json:"machine"`
-		Model     string  `json:"model"`
-		Effort    string  `json:"effort"`
-		Subscribe *bool   `json:"subscribe"`
-		Resume    string  `json:"resume"` // a stopped worker to carry on from
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	session := ""
-	if body.Resume != "" {
-		old, err := s.sup.resumeFrom(body.Resume)
-		if err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		// Its own computer, directory and agent: that is where the conversation is.
-		body.Kind, body.Cwd, session = old.Kind, old.Cwd, old.Session
-		m := old.Machine
-		body.Machine = &m
-		if body.Name == "" {
-			body.Name = old.Name
-		}
-		if body.Model == "" && body.Effort == "" {
-			body.Model, body.Effort = old.Model, old.Effort
-		}
-		if body.Thread == "" {
-			body.Thread = old.Thread
-		}
-	}
-	if strings.TrimSpace(body.Task) == "" {
-		writeJSON(w, 400, map[string]any{"error": "task is required"})
-		return
-	}
-	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
-		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
-		return
-	}
-	if body.By == "" {
-		body.By = routerName
-	}
-	if body.Thread == "" {
-		body.Thread = mainThread
-	}
-	// Workers subscribe to their own thread unless it is the shared main chat,
-	// which always stays with the router.
-	sub := body.Thread != mainThread
-	if body.Subscribe != nil {
-		sub = *body.Subscribe
-	}
-	machine := s.sup.settings().WorkerMachine
-	if session != "" {
-		machine = *body.Machine // an id already
-	} else if body.Machine != nil {
-		machine = s.machineByName(*body.Machine)
-	}
-	wk, started, err := s.sup.Spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, body.Model, body.Effort, sub, session)
-	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
-		return
-	}
-	// Most failures (the computer's herdr down, a bad directory) show in the
-	// first seconds: say them now, so nobody hears "started" first.
-	status := "starting"
-	select {
-	case err := <-started:
-		if err != nil {
-			writeJSON(w, 502, map[string]any{"error": "worker " + wk.Name + " failed to start: " + err.Error()})
-			return
-		}
-		status = "started"
-	case <-time.After(8 * time.Second):
-	}
-	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
-		"note": "its agent is starting; you will get a [collie] event when it reports, finishes, gets blocked or fails. Tell the human it is on its way, not that it is done"}
-	writeJSON(w, 202, res)
-}
-
-func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		To     string `json:"to"`
-		Text   string `json:"text"`
-		Thread string `json:"thread"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	wk := sp.st.Workers[body.To]
-	if wk == nil || wk.Ended {
-		sp.mu.Unlock()
-		writeJSON(w, 404, map[string]any{"error": "no running worker named " + body.To})
-		return
-	}
-	if body.Thread == "" {
-		body.Thread = wk.Thread
-	}
-	t := sp.ingestLocked("router", body.Thread, routerName, body.Text, "", body.To, "")
-	sp.mu.Unlock()
-	writeJSON(w, 202, map[string]any{"trigger": t.ID, "note": "queued; delivered when the worker is free"})
-}
-
-func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Worker string `json:"worker"`
-		Pane   string `json:"pane"`
-		Text   string `json:"text"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	name := body.Worker
-	if name == "" && body.Pane != "" {
-		// A worker on another computer reports through that computer's token.
-		if _, d := s.identity(r); d != nil && d.Kind == "machine" {
-			body.Pane = join(body.Pane, d.ID)
-		}
-		name = s.sup.workerByPane(body.Pane)
-	}
-	if name == "" {
-		writeJSON(w, 400, map[string]any{"error": "could not tell which worker you are; pass --worker <name>"})
-		return
-	}
-	if err := s.sup.Report(name, strings.TrimSpace(body.Text)); err != nil {
-		writeJSON(w, 404, map[string]any{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Worker string `json:"worker"`
-		Thread string `json:"thread"`
-		Off    bool   `json:"off"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.st.Workers[body.Worker] == nil || body.Thread == "" {
-		writeJSON(w, 400, map[string]any{"error": "worker and thread are required"})
-		return
-	}
-	if body.Thread == mainThread && !body.Off {
-		writeJSON(w, 400, map[string]any{"error": "chat:main always routes to the router"})
-		return
-	}
-	th := sp.threadLocked(body.Thread)
-	if body.Off {
-		th.Subscribers = remove(th.Subscribers, body.Worker)
-	} else if !contains(th.Subscribers, body.Worker) {
-		th.Subscribers = append(th.Subscribers, body.Worker)
-	}
-	sp.changed()
-	writeJSON(w, 200, map[string]any{"thread": th.ID, "subscribers": th.Subscribers})
-}
-
-func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Worker string `json:"worker"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	wk := sp.st.Workers[body.Worker]
-	sp.mu.Unlock()
-	if wk == nil {
-		writeJSON(w, 404, map[string]any{"error": "unknown worker"})
-		return
-	}
-	if wk.Session == "" && wk.PaneID != "" {
-		// herdr does not always know (Antigravity): ask the pane's machine.
-		local, m := split(wk.PaneID)
-		if ps := s.titlesFor(m, r.Context())[local]; ps.Session != "" {
-			sp.mu.Lock()
-			wk.Session = ps.Session
-			sp.mu.Unlock()
-		}
-	}
-	if wk.PaneID != "" {
-		// Esc stops the turn it is on, the way you would before closing it:
-		// Codex's turn lives in a shared daemon and would carry on without
-		// its window.
-		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
-		time.Sleep(700 * time.Millisecond)
-	}
-	if kinds[wk.Kind] == "codex" && wk.Session != "" {
-		// Its turn runs in Codex's shared daemon and outlives the terminal.
-		if err := s.stopCodexTurn(r.Context(), wk.Machine, wk.Session); err != nil {
-			log.Printf("stop %s: interrupt its codex turn: %v", wk.Name, err)
-		}
-	}
-	if wk.WorkspaceID != "" {
-		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wk.WorkspaceID}, nil)
-	}
-	sp.mu.Lock()
-	wk.Ended, wk.Status = true, "gone"
-	for _, th := range sp.st.Threads {
-		th.Subscribers = remove(th.Subscribers, wk.Name)
-	}
-	sp.addEntryLocked("event", wk.Thread, wk.Name+" 已停止", wk.Name, "info")
-	sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if out, ok := s.sup.Show(id); ok {
-		if strings.HasPrefix(out, "thread ") {
-			if older := threadHistory(s.sup.db, id, 1<<62, 40); len(older) > 15 {
-				out += fmt.Sprintf("  … %d older triggers in history (SQLite)\n", len(older)-15)
-			}
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		io.WriteString(w, out)
-		return
-	}
-	http.Error(w, "nothing found for "+id+" (ids look like t12, a thread like chat:main, or a worker name)", 404)
-}
-
-func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	io.WriteString(w, s.sup.List())
-}
-
-func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
-	sp := s.sup
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	ts := sp.st.Triggers
-	if len(ts) > 120 {
-		ts = ts[len(ts)-120:]
-	}
-	out := make([]*Trigger, 0, len(ts))
-	for i := len(ts) - 1; i >= 0; i-- {
-		cp := *ts[i]
-		cp.Text = clip(cp.Text, 600)
-		out = append(out, &cp)
-	}
-	ths := []*Thread{}
-	for _, th := range sp.st.Threads {
-		ths = append(ths, th)
-	}
-	sort.Slice(ths, func(i, j int) bool { return ths[i].LastAt.After(ths[j].LastAt) })
-	if len(ths) > 40 {
-		ths = ths[:40]
-	}
-	writeJSON(w, 200, map[string]any{"triggers": out, "threads": ths})
-}
-
-// ---------------------------------------------------------------- timers
-
-func (s *Server) superTimers(w http.ResponseWriter, r *http.Request) {
-	sp := s.sup
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"timers": sortedTimers(sp.st.Timers)})
-}
-
-func sortedTimers(ts []*Timer) []*Timer {
-	out := slices.Clone(ts)
-	endAt := func(t *Timer) time.Time {
-		if t.LastRun != nil && !t.LastRun.IsZero() {
-			return *t.LastRun
-		}
-		return t.NextRun
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.Enabled != b.Enabled {
-			return a.Enabled
-		}
-		if a.Enabled {
-			if a.NextRun.IsZero() != b.NextRun.IsZero() {
-				return !a.NextRun.IsZero()
-			}
-			if !a.NextRun.Equal(b.NextRun) {
-				return a.NextRun.Before(b.NextRun)
-			}
-			return idNum(a.ID) < idNum(b.ID)
-		}
-		ta, tb := endAt(a), endAt(b)
-		if ta.IsZero() != tb.IsZero() {
-			return !ta.IsZero()
-		}
-		if !ta.Equal(tb) {
-			return ta.After(tb)
-		}
-		return idNum(a.ID) > idNum(b.ID)
-	})
-	return out
-}
-
-func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Spec   string `json:"spec"`
-		Text   string `json:"text"`
-		Thread string `json:"thread"`
-		Target string `json:"target"`
-		Owner  string `json:"owner"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	next, err := parseSpec(body.Spec, time.Now())
-	if err != nil || strings.TrimSpace(body.Text) == "" {
-		msg := "text is required"
-		if err != nil {
-			msg = err.Error()
-		}
-		writeJSON(w, 400, map[string]any{"error": msg})
-		return
-	}
-	if body.Thread == "" {
-		body.Thread = mainThread
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	t := &Timer{ID: sp.st.nextID("m"), Spec: strings.TrimSpace(body.Spec), Thread: body.Thread, Target: body.Target,
-		Text: body.Text, NextRun: next, Enabled: true, Owner: body.Owner}
-	sp.st.Timers = append(sp.st.Timers, t)
-	sp.changed()
-	sp.mu.Unlock()
-	writeJSON(w, 200, t)
-}
-
-func (s *Server) superDeleteTimer(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	sp := s.sup
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	for i, t := range sp.st.Timers {
-		if t.ID == id {
-			sp.st.Timers = append(sp.st.Timers[:i], sp.st.Timers[i+1:]...)
-			sp.deletedTimers = append(sp.deletedTimers, id)
-			sp.changed()
-			writeJSON(w, 200, map[string]any{"ok": true})
-			return
-		}
-	}
-	writeJSON(w, 404, map[string]any{"error": "no timer " + id})
+	mux.HandleFunc("POST /hooks/managed/github/{instance}", s.managedGitHubWebhook)
+	mux.HandleFunc("GET /dl/{ref}/{n}", s.serveDownload) // signed, no sign-in (ext_links.go)
 }
 
 // ---------------------------------------------------------------- settings
@@ -703,11 +106,20 @@ func (s *Server) hookKey() string {
 
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
+	dir, bin := sp.routerTarget(sp.routerOn())
+	if dir == "" {
+		dir = sp.routerDir() // that computer not synced with yet
+	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
+	st := cloneSettings(sp.st.Settings)
+	st.WorkerTitle = normalizeWorkerTitle(st.WorkerTitle)
+	st.AutoArchiveHours = normalizeAutoArchiveHours(st.AutoArchiveHours)
+	pol := clonePolicies(sp.st.Policies)
+	leaders := sp.leaders.settings
+	sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{
-		"settings": sp.st.Settings, "policies": sp.st.Policies,
-		"hook_key": s.hookKey(), "router_dir": sp.routerDir(), "bin": sp.bin,
+		"settings": st, "policies": pol, "leader_mode": leaders,
+		"hook_key": s.hookKey(), "router_dir": dir, "bin": bin,
 	})
 }
 
@@ -715,7 +127,10 @@ func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
 // the notifications' link.
 func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		URL string `json:"url"`
+		URL  string `json:"url"`
+		Page string `json:"page"` // which page, so it can say it went to the background
+		Away bool   `json:"away"`
+		Idle int    `json:"idle"` // seconds since you last used it
 	}
 	if !decode(w, r, &body) {
 		return
@@ -723,54 +138,131 @@ func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(body.URL, "http://") && !strings.HasPrefix(body.URL, "https://") || len(body.URL) > 200 {
 		body.URL = ""
 	}
-	s.sup.Seen(body.URL)
+	s.sup.seenPage(clip(body.Page, 40), body.URL, body.Away, time.Duration(max(body.Idle, 0))*time.Second)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// superEarlier is Collie's chat before a given entry, a page at a time,
-// oldest first: what the page shows when you scroll back past what it has.
-// Optional `until=<entryID>` jumps straight down to a target message (plus a
-// small context cushion before it) in a single round-trip.
+// superEarlier pages through Collie's chat, oldest first. Around starts
+// a bounded window at a jump target; before and after extend either edge.
 func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
-	before := idNum(r.URL.Query().Get("before"))
-	if before <= 0 {
-		writeJSON(w, 400, map[string]any{"error": "before?"})
+	q := r.URL.Query()
+	before, after, around := idNum(q.Get("before")), idNum(q.Get("after")), idNum(q.Get("around"))
+	if before <= 0 && after <= 0 && around <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "before, after or around required"})
 		return
 	}
 	sp := s.sup
 	sp.flush() // what memory has but the DB not yet
-	const page = 120
-	var es []*Entry
-	var more bool
-	if until := idNum(r.URL.Query().Get("until")); until > 0 && until < before {
-		es, more = entryHistoryUntil(sp.db, mainThread, before, until, 24, 10000)
-	} else {
-		es = entryHistory(sp.db, mainThread, before, page+1)
-		more = len(es) > page
+	const page, contextRows = 120, 24
+	read := func(cursor int64, newer, inclusive bool, limit int) ([]*Entry, bool, error) {
+		es, err := mainEntryPage(sp.db, cursor, newer, inclusive, limit+1)
+		more := len(es) > limit
 		if more {
-			es = es[:page]
+			es = es[:limit]
 		}
+		if !newer {
+			slices.Reverse(es)
+		}
+		return es, more, err
 	}
-	if es == nil {
-		es = []*Entry{}
+	var es []*Entry
+	var more, newer bool
+	var err error
+	switch {
+	case around > 0:
+		es, more, err = read(around, false, false, contextRows)
+		if err == nil {
+			var next []*Entry
+			next, newer, err = read(around, true, true, contextRows+1)
+			es = append(es, next...)
+		}
+	case after > 0:
+		es, newer, err = read(after, true, false, page)
+	default:
+		es, more, err = read(before, false, false, page)
 	}
-	for i, j := 0, len(es)-1; i < j; i, j = i+1, j-1 {
-		es[i], es[j] = es[j], es[i]
+	if err != nil {
+		log.Printf("collie: read chat history: %v", err)
+		writeJSON(w, 500, map[string]string{"error": "读取聊天记录失败"})
+		return
 	}
-	writeJSON(w, 200, map[string]any{"entries": es, "more": more})
+	// Use the queried edges even if a private row is filtered out below.
+	var first, last string
+	if len(es) > 0 {
+		first, last = es[0].ID, es[len(es)-1].ID
+	}
+	machines := s.receiptMachines()
+	stored := sp.historicalReceiptTriggers(es)
+	sp.mu.Lock()
+	es = sp.receiptEntriesLocked(es, machines, stored)
+	topicColors := sp.persistedTopicColorsForEntriesLocked(es)
+	sp.mu.Unlock()
+	resp := map[string]any{"entries": es, "more": more, "newer": newer, "before": first, "after": last}
+	if mobileChatRequest(r) {
+		resp["entries"] = sp.mobileEntries(es)
+	}
+	if len(topicColors) > 0 {
+		resp["topic_colors"] = topicColors
+	}
+	writeJSON(w, 200, resp)
 }
 
-// superSearch searches full chat:main history for user/collie messages.
+// superSearchAuth enforces hub auth and explicitly rejects valid leader
+// capability tokens with 403 Forbidden rather than 401 Unauthorized.
+func (s *Server) superSearchAuth(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) {
+		if s.sup != nil {
+			s.sup.mu.Lock()
+			isLeader := s.sup.isLeaderCapabilityLocked(r)
+			s.sup.mu.Unlock()
+			if isLeader {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "此命令超出当前任务的范围"})
+				return
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if !s.node {
+		w.Header().Set("X-Collie-Web", s.webBuild())
+	}
+	s.superSearch(w, r)
+}
+
+// superSearch searches the unified FTS5 index and preserves legacy workers=1
+// task matching for main-chat search. task_q separates task terms from a status
+// prefix in q; an empty q without task_q lists recent openable ended tasks.
 func (s *Server) superSearch(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
-	thread := r.URL.Query().Get("thread")
+	if !s.authorizeSuperSearch(w, r) {
+		return
+	}
+	query := r.URL.Query()
+	q := query.Get("q")
+	thread := query.Get("thread")
+	scope := query.Get("scope")
+	cursor := query.Get("cursor")
 	limit := defaultSearchLimit
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+	if raw := strings.TrimSpace(query.Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
 		}
 	}
-	writeJSON(w, 200, s.sup.Search(thread, q, limit))
+	result, err := s.sup.SearchScoped(thread, q, limit, scope, cursor)
+	if err != nil {
+		log.Printf("search: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "搜索失败，请稍后重试"})
+		return
+	}
+	if query.Get("workers") == "1" && normalizeSearchScope(scope) == searchScopeChat && (thread == "" || thread == mainThread) {
+		taskQuery, recentOnly := result.Query, false
+		if query.Has("task_q") {
+			taskQuery = query.Get("task_q")
+		} else {
+			recentOnly = result.Query == ""
+		}
+		result.Workers = s.searchWorkerTasks(taskQuery, recentOnly)
+	}
+	writeJSON(w, 200, result)
 }
 
 // superLark says whom the hub's lark-cli would write to.
@@ -781,17 +273,43 @@ func (s *Server) superLark(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Settings *Settings `json:"settings"`
-		Policies []Policy  `json:"policies"`
+		Settings *json.RawMessage `json:"settings"`
+		Policies []Policy         `json:"policies"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	sp := s.sup
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
+	wasPaused := sp.st.Settings.Paused
+	wasAutoApprove := sp.st.Settings.AutoApproveCommand
+	wasNotifyStash := sp.st.Settings.NotifyStash
 	if body.Settings != nil {
-		ns := *body.Settings
+		ns := Settings{}
+		if err := json.Unmarshal(*body.Settings, &ns); err != nil {
+			sp.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid settings: " + err.Error()})
+			return
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(*body.Settings, &fields); err != nil {
+			sp.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid settings: " + err.Error()})
+			return
+		}
+		if _, ok := fields["auto_approve_command"]; !ok {
+			ns.AutoApproveCommand = sp.st.Settings.AutoApproveCommand
+		}
+		if _, ok := fields["promise_check"]; !ok {
+			ns.PromiseCheck = sp.st.Settings.PromiseCheck
+		}
+		if _, ok := fields["auto_pick_seconds"]; !ok {
+			ns.AutoPickSeconds = sp.st.Settings.AutoPickSeconds
+		} else if _, valid := autoPickDuration(ns.AutoPickSeconds); !valid {
+			sp.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid auto_pick_seconds"})
+			return
+		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}
@@ -801,11 +319,20 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if ns.NotifyLevel != "normal" {
 			ns.NotifyLevel = "quiet"
 		}
+		ns.WorkerTitle = normalizeWorkerTitle(ns.WorkerTitle)
+		ns.AutoArchiveHours = normalizeAutoArchiveHours(ns.AutoArchiveHours)
 		for _, p := range []*string{&ns.RouterModel, &ns.RouterEffort, &ns.WorkerModel, &ns.WorkerEffort} {
 			if *p = strings.TrimSpace(*p); !modelNameRe.MatchString(*p) {
 				*p = ""
 			}
 		}
+		for _, p := range []*string{&ns.RouterAlias, &ns.WorkerAlias} {
+			if *p = strings.TrimSpace(*p); !aliasNameRe.MatchString(*p) {
+				*p = ""
+			}
+		}
+		ns.aliasesOwnModels()
+		ns.RouterMachine = s.machineByName(ns.RouterMachine)
 		ns.migrateReply()
 		if ns.DreamAt != "off" {
 			var h, m int
@@ -820,14 +347,65 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		} else if ns.RotatePct < 0 {
 			ns.RotatePct = -1
 		}
+		if ns.WorkerCompactPct > 95 || (ns.WorkerCompactPct > 0 && ns.WorkerCompactPct < 20) {
+			ns.WorkerCompactPct = 0
+		} else if ns.WorkerCompactPct < 0 {
+			ns.WorkerCompactPct = -1
+		}
 		ns.WorkerMachine = s.machineByName(ns.WorkerMachine)
-		if ns.WorkerMachine == "" {
-			// Paths on other computers are resolved there, against their home.
-			ns.WorkerCwd = s.expand(ns.WorkerCwd)
-		} else if ns.WorkerCwd == "" {
+		// Kept as written, "~" unless given: it is resolved on the computer
+		// the work runs on, against that computer's home, so it still fits
+		// when the work moves to another computer.
+		if ns.WorkerCwd = strings.TrimSpace(ns.WorkerCwd); ns.WorkerMachine == "" {
+			ns.WorkerCwd = s.tilde(ns.WorkerCwd)
+		}
+		if ns.WorkerCwd == "" {
 			ns.WorkerCwd = "~"
 		}
-		sp.st.Settings = ns
+		if ns.MaxWorkersPerNode < 0 {
+			ns.MaxWorkersPerNode = 0
+		}
+		if len(ns.MachineMaxWorkers) > 0 {
+			cleaned := make(map[string]int, len(ns.MachineMaxWorkers))
+			for k, v := range ns.MachineMaxWorkers {
+				if k = strings.TrimSpace(k); k != "" && v > 0 {
+					cleaned[k] = v
+				}
+			}
+			if len(cleaned) > 0 {
+				ns.MachineMaxWorkers = cleaned
+			} else {
+				ns.MachineMaxWorkers = nil
+			}
+		} else {
+			ns.MachineMaxWorkers = nil
+		}
+		if ns.WorkerIdleGCMinutes < -1 {
+			ns.WorkerIdleGCMinutes = -1
+		}
+		prev := sp.st.Settings
+		// Grants are owned by the dedicated command-family API/CLI and the
+		// human approval flow. A generic settings POST — even one carrying a
+		// command_families field — can neither add nor remove grants.
+		ns.CommandFamilies = slices.Clone(prev.CommandFamilies)
+		if !slices.Equal(prev.RouterArgs, ns.RouterArgs) || prev.AskPermissions != ns.AskPermissions {
+			// Older launch records lack these options. Use the saved values
+			// before the first edit until the next launch records fresh ones.
+			if launch := sp.routerLaunchLocked(); launch.Options == nil {
+				launch.Options = routerOptions(prev)
+				sp.saveRouterLaunchLocked(launch)
+			}
+		}
+		if prev.AutoPickSeconds > 0 && ns.AutoPickSeconds == 0 {
+			if err := sp.disableAllAutoPicksLocked(ns, sp.now()); err != nil {
+				sp.mu.Unlock()
+				queuedWriteError(w, err)
+				return
+			}
+		} else {
+			sp.st.Settings = ns
+		}
+		sp.syncNotifyStashSettingsLocked(ns.NotifyStash)
 	}
 	if body.Policies != nil {
 		valid := []Policy{}
@@ -839,190 +417,38 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		sp.st.Policies = valid
 	}
 	sp.changed()
+	settings, policies := cloneSettings(sp.st.Settings), clonePolicies(sp.st.Policies)
+	unpaused := wasPaused && !settings.Paused
+	autoApproveOn := !wasAutoApprove && settings.AutoApproveCommand && !settings.Paused
+	releaseStash := wasNotifyStash && !settings.NotifyStash
+	sp.mu.Unlock()
+	if unpaused || autoApproveOn || releaseStash {
+		sp.wakeRouterLoop()
+	}
+
+	if body.Policies != nil && s.ext != nil {
+		s.ext.pushSettings() // an ignored source has its requests no longer marked 在做了
+	}
 	if body.Settings != nil {
+		sp.routerFilesWG.Add(1)
 		go func() { // ROUTER.md quotes some settings (reply length, where workers go)
+			defer sp.routerFilesWG.Done()
 			if err := sp.writeRouterFiles(); err != nil {
 				log.Printf("router files: %v", err)
 			}
 		}()
 	}
-	writeJSON(w, 200, map[string]any{"settings": sp.st.Settings, "policies": sp.st.Policies})
+	writeJSON(w, 200, map[string]any{"settings": settings, "policies": policies})
 }
 
 func (s *Server) superRestartRouter(w http.ResponseWriter, r *http.Request) {
-	s.sup.RestartRouter(r.Context())
+	if err := s.sup.RestartRouter(r.Context()); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, 202, map[string]any{"ok": true})
 }
 
-// ---------------------------------------------------------------- webhooks
-
-// webhook ingests external events (GitHub, Feishu/Lark, anything that can
-// POST JSON). It acknowledges immediately; filtering and routing happen in
-// the inbox, never in the request path.
-func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	want := s.hookKey()
-	if subtle.ConstantTimeCompare([]byte(key), []byte(want)) != 1 && !s.authed(r) {
-		writeJSON(w, 401, map[string]any{"error": "bad hook key"})
-		return
-	}
-	src := strings.ToLower(r.PathValue("source"))
-	if !nameRe.MatchString(src) {
-		writeJSON(w, 400, map[string]any{"error": "bad source name"})
-		return
-	}
-	raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
-	var payload map[string]any
-	json.Unmarshal(raw, &payload)
-
-	// Feishu/Lark URL verification handshake.
-	if payload["type"] == "url_verification" {
-		writeJSON(w, 200, map[string]any{"challenge": payload["challenge"]})
-		return
-	}
-
-	thread, from, text, idem := genericEvent(src, payload, raw, r)
-	switch {
-	case r.Header.Get("X-GitHub-Event") != "":
-		thread, from, text = githubEvent(r.Header.Get("X-GitHub-Event"), payload)
-		idem = r.Header.Get("X-GitHub-Delivery")
-	case payload["header"] != nil && payload["event"] != nil:
-		thread, from, text, idem = feishuEvent(payload)
-	}
-	if text == "" {
-		writeJSON(w, 202, map[string]any{"ok": true, "ignored": "empty event"})
-		return
-	}
-	t := s.sup.Ingest("webhook:"+src, thread, from, text, idem, "", "")
-	res := map[string]any{"ok": true}
-	if t != nil {
-		res["trigger"], res["action"] = t.ID, t.Action
-	} else {
-		res["duplicate"] = true
-	}
-	writeJSON(w, 202, res)
-}
-
-func str(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case float64:
-		return fmt.Sprintf("%.0f", x)
-	}
-	return ""
-}
-
-func dig(m map[string]any, path ...string) any {
-	var cur any = m
-	for _, p := range path {
-		mm, ok := cur.(map[string]any)
-		if !ok {
-			return nil
-		}
-		cur = mm[p]
-	}
-	return cur
-}
-
-func genericEvent(src string, p map[string]any, raw []byte, r *http.Request) (thread, from, text, idem string) {
-	thread = r.Header.Get("X-Collie-Thread")
-	if thread == "" {
-		thread = str(p["thread"])
-	}
-	if thread == "" {
-		thread = src
-	}
-	if !strings.Contains(thread, ":") {
-		thread = src + ":" + thread
-	}
-	from = str(p["from"])
-	text = str(p["text"])
-	if text == "" {
-		text = clip(string(raw), 4000)
-	}
-	idem = r.Header.Get("X-Idempotency-Key")
-	if idem == "" {
-		idem = str(p["id"])
-	}
-	return
-}
-
-func githubEvent(kind string, p map[string]any) (thread, from, text string) {
-	repo := str(dig(p, "repository", "full_name"))
-	num := str(dig(p, "issue", "number"))
-	if num == "" {
-		num = str(dig(p, "pull_request", "number"))
-	}
-	if num == "" {
-		num = str(p["number"])
-	}
-	thread = "github:" + repo
-	if num != "" {
-		thread += "#" + num
-	}
-	from = str(dig(p, "sender", "login"))
-	title := str(dig(p, "issue", "title"))
-	if title == "" {
-		title = str(dig(p, "pull_request", "title"))
-	}
-	body := str(dig(p, "comment", "body"))
-	if body == "" {
-		body = str(dig(p, "review", "body"))
-	}
-	if body == "" {
-		body = str(dig(p, "issue", "body"))
-	}
-	if body == "" {
-		body = str(dig(p, "pull_request", "body"))
-	}
-	url := str(dig(p, "comment", "html_url"))
-	if url == "" {
-		url = str(dig(p, "issue", "html_url"))
-	}
-	if url == "" {
-		url = str(dig(p, "pull_request", "html_url"))
-	}
-	if kind == "check_run" || kind == "workflow_run" || kind == "check_suite" {
-		name := str(dig(p, kind, "name"))
-		concl := str(dig(p, kind, "conclusion"))
-		branch := str(dig(p, kind, "head_branch"))
-		url = str(dig(p, kind, "html_url"))
-		if concl == "" {
-			return thread, from, ""
-		}
-		return thread, from, fmt.Sprintf("GitHub %s %q on %s: %s\n%s", kind, name, branch, concl, url)
-	}
-	text = fmt.Sprintf("GitHub %s/%s on %s: %s\n%s\n%s", kind, str(p["action"]), thread, title, clip(body, 2500), url)
-	return thread, from, strings.TrimSpace(text)
-}
-
-func feishuEvent(p map[string]any) (thread, from, text, idem string) {
-	idem = str(dig(p, "header", "event_id"))
-	msg, _ := dig(p, "event", "message").(map[string]any)
-	if msg == nil {
-		return "feishu:events", "", clip(fmt.Sprint(p["event"]), 2000), idem
-	}
-	chat := str(msg["chat_id"])
-	root := str(msg["root_id"])
-	if root == "" {
-		root = str(msg["message_id"])
-	}
-	thread = "feishu:" + chat + ":" + root
-	from = str(dig(p, "event", "sender", "sender_id", "open_id"))
-	var content struct {
-		Text string `json:"text"`
-	}
-	json.Unmarshal([]byte(str(msg["content"])), &content)
-	text = content.Text
-	if text == "" {
-		text = "[" + str(msg["message_type"]) + " message]"
-	}
-	return thread, from, "Feishu message in " + chat + ":\n" + text, idem
-}
-
-// machineByName accepts a machine id or its display name ("" or "hub" = the
-// hub's own machine).
 func (s *Server) machineByName(n string) string {
 	n = strings.TrimSpace(n)
 	if n == "" || n == "hub" || n == "local" {
@@ -1036,59 +462,14 @@ func (s *Server) machineByName(n string) string {
 	return n
 }
 
+// aliasesOwnModels: an alias brings its own model (the Router's, its own
+// arguments too); the effort is still chosen with one.
+func (ns *Settings) aliasesOwnModels() {
+	if ns.RouterAlias != "" {
+		ns.RouterArgs, ns.RouterModel = nil, ""
+	}
+	ns.WorkerAgentSettings.aliasOwnsModel()
+}
+
 // modelNameRe: model ids and effort names go onto a command line as one argument.
 var modelNameRe = regexp.MustCompile(`^[A-Za-z0-9._:/@\[\]-]{0,120}$`)
-
-// superAnswer: the router answers a dialog a worker is stuck on, by choice
-// number, label words or "esc". The human sees what it picked.
-func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Worker string `json:"worker"`
-		Choice string `json:"choice"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	sp := s.sup
-	sp.mu.Lock()
-	wk := sp.st.Workers[body.Worker]
-	sp.mu.Unlock()
-	if wk == nil || wk.Ended || wk.PaneID == "" {
-		writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
-		return
-	}
-	rr, err := s.herdr.Read(r.Context(), wk.PaneID, "detection", "text", 0)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !screenAsks(rr.Text) {
-		writeJSON(w, 409, map[string]any{"error": body.Worker + " isn't showing a dialog now"})
-		return
-	}
-	a := parseApproval(rr.Text)
-	label := "Esc"
-	if strings.EqualFold(strings.TrimSpace(body.Choice), "esc") {
-		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
-	} else {
-		c, ok := pickChoice(a, body.Choice)
-		if !ok {
-			var list []string
-			for i, c := range a.Choices {
-				list = append(list, fmt.Sprintf("%d. %s", i+1, c.Label))
-			}
-			writeJSON(w, 400, map[string]any{"error": "no single choice matches " + strconv.Quote(body.Choice), "choices": list})
-			return
-		}
-		label, err = strings.Join(strings.Fields(c.Label), " "), sp.choose(r.Context(), wk.PaneID, c)
-	}
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	sp.mu.Lock()
-	sp.noteAnsweredLocked(wk)
-	sp.addEntryLocked("event", wk.Thread, "替 "+wk.Name+" 选了："+clip(label, 80), wk.Name, "info")
-	sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"ok": true, "picked": label})
-}

@@ -7,32 +7,48 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 // A Machine is one computer whose herdr Collie can drive: the hub's own
 // machine, or a computer whose node has dialed in (see node.go).
 type Machine struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	OS   string `json:"os,omitempty"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	OS    string `json:"os,omitempty"`
+	Cores int    `json:"cores,omitempty"`
 	// Version of collie it runs; "" for nodes from before v0.2.5.
-	Version string `json:"version,omitempty"`
+	Version          string `json:"version,omitempty"`
+	diagnostics      bool
+	diskScan         bool
+	nativeArchives   bool
+	autoArchiveCheck bool
+	wbPrivate        bool // node can filter private Router questions from its structured transcript responses
 	// Agents it has installed (herdr kinds); nil when not known.
-	Agents []string  `json:"agents"`
-	Home   string    `json:"home,omitempty"`
-	Bin    string    `json:"-"`
-	Local  bool      `json:"local"`
-	Online bool      `json:"online"`
-	Since  time.Time `json:"since,omitempty"`
+	Agents []string `json:"agents"`
+	Home   string   `json:"home,omitempty"`
+	// RealHome is the symlink-resolved Home reported by the node ("" for
+	// older nodes); recovery folds physical cwds back onto Home with it.
+	RealHome string    `json:"real_home,omitempty"`
+	Bin      string    `json:"-"`
+	Local    bool      `json:"local"`
+	Online   bool      `json:"online"`
+	Since    time.Time `json:"since,omitempty"`
 
 	conn   *herdrConn
-	client *http.Client // remote only: the node's own API, through the tunnel
-	ip     string       // remote only: where it connects from
-	ui     string       // remote only: its local web UI (http://127.0.0.1:port), if any
+	socket string                                      // local only: herdr API socket path
+	ext    func(ctx context.Context) (net.Conn, error) // remote only: an extension's stream (ext_proc.go)
+	client *http.Client                                // remote only: the node's own API, through the tunnel
+	snap   *listSnap                                   // cached watch lists & per-machine pane.list ordering (node_watch.go)
+	epoch  uint64                                      // attachment generation for cross-reconnect ordering
+	ip     string                                      // remote only: where it connects from
+	ui     string                                      // remote only: its local web UI (http://127.0.0.1:port), if any
 	close  func()
 }
 
@@ -50,12 +66,20 @@ type Herdr struct {
 	local    *Machine
 	remote   map[string]*Machine
 	names    map[string]string // agent name → its pane id, suffixed on remote machines
+	located  map[agentLocation]string
 	onChange func()
+	closeMu  sync.Mutex
+	closes   map[string]*machineCloses // per-machine recent workspace.close/pane.close records
+	// logged finds a prompt in the agent's own log (Server.promptLogged);
+	// nil leaves Prompt with the screen alone.
+	logged func(ctx context.Context, pane, probe string, since int64) (size int64, found, ok bool)
 
 	// named remembers the names Collie gave the agents it started. herdr 0.8
 	// drops an agent's name once the launch is confirmed; newer versions keep
 	// it, and their answer wins.
 	named     map[string]string // pane id → name
+	nameSeq   uint64
+	nameRev   map[string]uint64 // agent name → latest Remember/forget sequence
 	saveNames func(map[string]string)
 
 	// runs: the model and effort Collie started an agent with ("" = the
@@ -64,53 +88,70 @@ type Herdr struct {
 	runs     map[string][2]string
 	saveRuns func(map[string][2]string)
 
-	asks map[string]askCheck // pane → recent look at an "idle" screen
+	asks       map[string]askCheck      // pane → recent status from a dialog screen
+	askGen     map[string]uint64        // pane → bumped on send_keys/send_text/prompt
+	askProbing map[string]bool          // pane → async blocked refresh in flight
+	reading    map[string]*inflightRead // pane → in-flight detection/text/0 read
+	unfolded   map[string]time.Time     // pane → when Codex's queued question was last opened
+	nowFn      func() time.Time         // test clock; nil uses time.Now
+
+	listWake paneWake               // the state streams, woken when a node's lists change
+	listVer  map[string]listVersion // machine -> newest pane.list version used for named pruning
+}
+
+func (h *Herdr) now() time.Time {
+	if h.nowFn != nil {
+		return h.nowFn()
+	}
+	return time.Now()
 }
 
 func newHerdr(socket, hostname, home string) *Herdr {
-	return &Herdr{
-		local:  &Machine{ID: "", Name: hostname, Home: home, Local: true, conn: &herdrConn{dial: unixDialer(socket)}},
-		remote: map[string]*Machine{},
-		names:  map[string]string{},
-		named:  map[string]string{},
-		runs:   map[string][2]string{},
-		asks:   map[string]askCheck{},
+	h := &Herdr{
+		local:    &Machine{ID: "", Name: hostname, OS: runtime.GOOS + "/" + runtime.GOARCH, Cores: runtime.NumCPU(), Home: home, RealHome: resolveRealHome(home), Local: true, Version: version, socket: socket, conn: &herdrConn{}, snap: &listSnap{}, epoch: machineEpoch.Add(1)},
+		remote:   map[string]*Machine{},
+		names:    map[string]string{},
+		named:    map[string]string{},
+		runs:     map[string][2]string{},
+		asks:     map[string]askCheck{},
+		unfolded: map[string]time.Time{},
+	}
+	h.local.conn.dial = h.localReconnectDialer(unixDialer(socket))
+	return h
+}
+
+// localReconnectDialer watches the local herdr socket lifecycle. A refused or
+// absent socket means the local herdr process is gone; the first successful
+// dial afterwards starts a fresh attachment generation, so cached per-pane
+// verification (e.g. permission-bypass flags) cannot survive a herdr restart
+// that reuses pane ids.
+func (h *Herdr) localReconnectDialer(dial func(ctx context.Context) (net.Conn, error)) func(ctx context.Context) (net.Conn, error) {
+	var down atomic.Bool
+	return func(ctx context.Context) (net.Conn, error) {
+		c, err := dial(ctx)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+				down.Store(true)
+			}
+			return c, err
+		}
+		if down.Swap(false) {
+			h.bumpLocalEpoch()
+		}
+		return c, nil
 	}
 }
 
-type askCheck struct {
-	at   time.Time
-	asks bool
-}
-
-// idleButAsking corrects herdr's "idle" for a pane whose screen shows a
-// question (herdr 0.8 misses some dialogs, like claude's folder trust).
-func (h *Herdr) idleButAsking(ctx context.Context, pane string) bool {
-	h.mu.RLock()
-	c, ok := h.asks[pane]
-	h.mu.RUnlock()
-	if ok && time.Since(c.at) < 3*time.Second {
-		return c.asks
-	}
-	asks := h.ScreenAsks(ctx, pane)
+// bumpLocalEpoch invalidates every state keyed by the local attachment
+// generation after the local herdr process comes back.
+func (h *Herdr) bumpLocalEpoch() {
 	h.mu.Lock()
-	h.asks[pane] = askCheck{time.Now(), asks}
+	h.local.epoch = machineEpoch.Add(1)
 	h.mu.Unlock()
-	return asks
 }
 
-// fixStatus rewrites agent_status "idle" to "blocked" where the screen asks.
-func (h *Herdr) fixStatus(ctx context.Context, item map[string]any) bool {
-	pane, _ := item["pane_id"].(string)
-	if st, _ := item["agent_status"].(string); st != "idle" || pane == "" || item["agent"] == nil {
-		return false
-	}
-	if h.idleButAsking(ctx, pane) {
-		item["agent_status"] = "blocked"
-		return true
-	}
-	return false
-}
+// BumpLocalEpoch is the test seam for a local herdr restart.
+func (h *Herdr) BumpLocalEpoch() { h.bumpLocalEpoch() }
 
 // LoadNames restores remembered agent names and sets how to persist them.
 func (h *Herdr) LoadNames(m map[string]string, save func(map[string]string)) {
@@ -130,6 +171,7 @@ func (h *Herdr) Remember(pane, name string) {
 	h.mu.Lock()
 	h.named[pane] = name
 	h.names[name] = pane
+	h.bumpNameRevLocked(name)
 	h.persistNamesLocked()
 	h.mu.Unlock()
 }
@@ -221,14 +263,29 @@ func join(id, machine string) string {
 
 func (h *Herdr) machine(id string) (*Machine, error) {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if id == "" {
-		return h.local, nil
+	m := h.local
+	if id != "" {
+		m = h.remote[id]
+		if m == nil || !m.Online {
+			h.mu.RUnlock()
+			return nil, &HerdrError{Code: "machine_offline", Message: fmt.Sprintf("machine %q is not connected", id)}
+		}
 	}
-	m := h.remote[id]
-	if m == nil || !m.Online {
-		return nil, &HerdrError{Code: "machine_offline", Message: fmt.Sprintf("machine %q is not connected", id)}
+	ready := m.epoch != 0 && m.snap != nil
+	h.mu.RUnlock()
+	if ready {
+		return m, nil
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m = h.local
+	if id != "" {
+		m = h.remote[id]
+		if m == nil || !m.Online {
+			return nil, &HerdrError{Code: "machine_offline", Message: fmt.Sprintf("machine %q is not connected", id)}
+		}
+	}
+	initMachineListStateLocked(m, false)
 	return m, nil
 }
 
@@ -251,6 +308,7 @@ func (h *Herdr) attach(m *Machine) {
 	if old := h.remote[m.ID]; old != nil && old.close != nil {
 		old.close()
 	}
+	initMachineListStateLocked(m, true)
 	h.remote[m.ID] = m
 	cb := h.onChange
 	h.mu.Unlock()
@@ -340,31 +398,84 @@ func (h *Herdr) call(ctx context.Context, method string, params any) (json.RawMe
 	if err != nil {
 		return nil, err
 	}
+	var closeLocalID string
+	var closeWildcard bool
+	if method == "workspace.close" || method == "pane.close" {
+		idKey := "workspace_id"
+		if method == "pane.close" {
+			idKey = "pane_id"
+		}
+		localID, _ := p[idKey].(string)
+		closeLocalID = localID
+		if method == "workspace.close" {
+			if cg, _ := p["close_group"].(bool); cg {
+				closeWildcard = true
+			}
+		}
+		if localID != "" && !isCanonicalCloseID(method, localID) {
+			if resolved, authoritative, ok := h.resolveCloseTarget(ctx, mc, method, localID); ok {
+				closeLocalID = resolved
+				if authoritative {
+					p[idKey] = resolved
+				}
+			} else {
+				closeWildcard = true
+			}
+		}
+	}
 	raw, err := mc.conn.call(ctx, method, p)
 	if err != nil {
 		return raw, err
 	}
-	if method == "pane.send_keys" || method == "pane.send_text" {
-		if id, _ := p["pane_id"].(string); id != "" {
+	if method == herdrPaneSendKeys || method == herdrPaneSendText || method == "agent.prompt" {
+		id, _ := p["pane_id"].(string)
+		if id == "" && method == "agent.prompt" {
+			id, _ = p["target"].(string)
+		}
+		if id != "" {
 			h.mu.Lock()
+			if h.askGen == nil {
+				h.askGen = map[string]uint64{}
+			}
 			delete(h.asks, id)
-			delete(h.asks, join(id, target))
+			h.askGen[id]++
+			if full := join(id, target); full != id {
+				delete(h.asks, full)
+				h.askGen[full]++
+			}
 			h.mu.Unlock()
 		}
+	}
+	if method == "workspace.close" || method == "pane.close" {
+		fullID := ""
+		if !closeWildcard && closeLocalID != "" {
+			fullID = join(closeLocalID, target)
+		}
+		mc.snap.invalidateWatch()
+		h.recordClose(target, method, fullID)
 	}
 	if target != "" {
 		raw = suffixIDs(raw, target)
 	}
 	if method == "agent.get" || method == "pane.get" {
 		key := map[string]string{"agent.get": "agent", "pane.get": "pane"}[method]
-		var body map[string]map[string]any
-		if json.Unmarshal(raw, &body) == nil && body[key] != nil {
-			changed := h.fixStatus(ctx, body[key])
-			if pane, _ := body[key]["pane_id"].(string); body[key]["name"] == nil && h.namedFor(pane) != "" {
-				body[key]["name"], changed = h.namedFor(pane), true
+		var body map[string]json.RawMessage
+		var item map[string]any
+		if json.Unmarshal(raw, &body) == nil && json.Unmarshal(body[key], &item) == nil && item != nil {
+			changed := h.fixStatus(ctx, item)
+			if !rawAgentNames(ctx) {
+				pane, _ := item["pane_id"].(string)
+				current, _ := item["name"].(string)
+				if name := h.namedFor(pane); current == "" && name != "" {
+					item["name"], changed = name, true
+				}
 			}
 			if changed {
-				raw, _ = json.Marshal(body)
+				body[key], err = json.Marshal(item)
+				if err != nil {
+					return nil, err
+				}
+				return json.Marshal(body)
 			}
 		}
 	}
@@ -377,134 +488,27 @@ func (h *Herdr) namedFor(pane string) string {
 	return h.named[pane]
 }
 
-func (h *Herdr) paneOfName(ctx context.Context, name string) string {
-	h.mu.RLock()
-	p, ok := h.names[name]
-	h.mu.RUnlock()
-	if ok {
-		return p
-	}
-	h.Agents(ctx) // refreshes the name index
+func (h *Herdr) listedPaneOfName(name string) string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.names[name]
 }
 
-// fanOut runs a list call on every online machine and merges the results.
-// The hub's machine failing is reported only when nothing else answered.
-func (h *Herdr) fanOut(ctx context.Context, method string) (json.RawMessage, error) {
-	key := map[string]string{"workspace.list": "workspaces", "pane.list": "panes", "agent.list": "agents"}[method]
-	ms := h.Machines()
-	type res struct {
-		id    string
-		items []json.RawMessage
-		err   error
+// agentLocation distinguishes same-named agents owned by different instances.
+type agentLocation struct{ name, machine, cwd string }
+
+func (h *Herdr) listedPaneAt(location agentLocation) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.located[location]
+}
+
+func (h *Herdr) paneOfName(ctx context.Context, name string) string {
+	if pane := h.listedPaneOfName(name); pane != "" {
+		return pane
 	}
-	ch := make(chan res, len(ms))
-	n := 0
-	for _, m := range ms {
-		if !m.Local && !m.Online {
-			continue
-		}
-		n++
-		go func(m Machine) {
-			mc, err := h.machine(m.ID)
-			if err != nil {
-				ch <- res{id: m.ID, err: err}
-				return
-			}
-			raw, err := mc.conn.call(ctx, method, nil)
-			if err != nil {
-				ch <- res{id: m.ID, err: err}
-				return
-			}
-			if m.ID != "" {
-				raw = suffixIDs(raw, m.ID)
-			}
-			var body map[string][]json.RawMessage
-			json.Unmarshal(raw, &body)
-			ch <- res{id: m.ID, items: body[key]}
-		}(m)
-	}
-	merged := []json.RawMessage{}
-	var localErr error
-	ok := 0
-	byMachine := map[string][]json.RawMessage{}
-	for i := 0; i < n; i++ {
-		r := <-ch
-		if r.err != nil {
-			if r.id == "" {
-				localErr = r.err
-			}
-			continue
-		}
-		ok++
-		byMachine[r.id] = r.items
-	}
-	h.mu.Lock()
-	h.local.Online = localErr == nil
-	h.mu.Unlock()
-	if ok == 0 && localErr != nil {
-		return nil, localErr
-	}
-	for _, m := range ms { // stable order: hub machine first
-		merged = append(merged, byMachine[m.ID]...)
-	}
-	if method == "agent.list" || method == "pane.list" {
-		for i, it := range merged {
-			var a map[string]any
-			if json.Unmarshal(it, &a) == nil && h.fixStatus(ctx, a) {
-				merged[i], _ = json.Marshal(a)
-			}
-		}
-	}
-	if method == "agent.list" {
-		names := map[string]string{}
-		h.mu.Lock()
-		for i, it := range merged {
-			var a map[string]any
-			if json.Unmarshal(it, &a) != nil {
-				continue
-			}
-			pane, _ := a["pane_id"].(string)
-			name, _ := a["name"].(string)
-			if name == "" && h.named[pane] != "" {
-				name = h.named[pane]
-				a["name"] = name
-				merged[i], _ = json.Marshal(a)
-			}
-			if name != "" && pane != "" {
-				names[name] = pane
-			}
-		}
-		h.names = names
-		h.mu.Unlock()
-	}
-	if method == "pane.list" {
-		// Forget names of panes that are gone, on machines that answered.
-		live := map[string]bool{}
-		for _, it := range merged {
-			var p struct {
-				ID string `json:"pane_id"`
-			}
-			if json.Unmarshal(it, &p) == nil {
-				live[p.ID] = true
-			}
-		}
-		h.mu.Lock()
-		changed := false
-		for pane := range h.named {
-			if _, ok := byMachine[machineOf(pane)]; ok && !live[pane] {
-				delete(h.named, pane)
-				changed = true
-			}
-		}
-		if changed {
-			h.persistNamesLocked()
-		}
-		h.mu.Unlock()
-	}
-	return json.Marshal(map[string]any{key: merged})
+	h.Agents(context.WithValue(ctx, cachedListsKey{}, false)) // refreshes the live name index
+	return h.listedPaneOfName(name)
 }
 
 func machineOf(id string) string { _, m := split(id); return m }
@@ -536,84 +540,3 @@ func suffixIDs(raw json.RawMessage, machine string) json.RawMessage {
 	b, _ := json.Marshal(walk(v))
 	return b
 }
-
-// streamDialer opens a fresh multiplexed stream for one purpose on a node.
-func streamDialer(open func() (net.Conn, error), kind string) func(ctx context.Context) (net.Conn, error) {
-	return func(ctx context.Context) (net.Conn, error) {
-		c, err := open()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := c.Write([]byte(kind + "\n")); err != nil {
-			c.Close()
-			return nil, err
-		}
-		return c, nil
-	}
-}
-
-// Prompt submits text to an agent. herdr 0.8 refuses agent.prompt while it
-// still marks the agent launch_pending, which can stick for good; once herdr
-// reports the agent idle the terminal is ready, so paste into the pane and
-// press enter instead.
-func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
-	err := h.Call(ctx, "agent.prompt", map[string]any{"target": target, "text": text}, nil)
-	var he *HerdrError
-	if err == nil || !errors.As(err, &he) || (he.Code != "agent_not_found" && he.Code != "agent_not_ready") {
-		return err
-	}
-	pane := target
-	if !strings.Contains(pane, ":") {
-		if pane = h.paneOfName(ctx, target); pane == "" {
-			return err
-		}
-	}
-	var info struct {
-		Agent struct {
-			Status string `json:"agent_status"`
-		} `json:"agent"`
-	}
-	if h.Call(ctx, "agent.get", map[string]any{"target": pane}, &info) != nil {
-		return err
-	}
-	switch info.Agent.Status {
-	case "idle", "done":
-	case "working", "blocked":
-		return &HerdrError{Code: "agent_blocked", Message: "agent is " + info.Agent.Status}
-	default:
-		return err // still starting: let the caller retry
-	}
-	// herdr 0.8 also says "idle" while a dialog (folder trust, a permission
-	// question) is up; pasting there would answer it. Look first.
-	if h.ScreenAsks(ctx, pane) {
-		return &HerdrError{Code: "agent_blocked", Message: "agent is showing a question"}
-	}
-	// Bracketed paste keeps multi-line text in one message.
-	if e := h.Call(ctx, "pane.send_text", map[string]any{"pane_id": pane, "text": "\x1b[200~" + text + "\x1b[201~"}, nil); e != nil {
-		return e
-	}
-	time.Sleep(300 * time.Millisecond)
-	return h.Call(ctx, "pane.send_keys", map[string]any{"pane_id": pane, "keys": []string{"enter"}}, nil)
-}
-
-// ScreenAsks reports whether a pane's screen shows a question with choices.
-func (h *Herdr) ScreenAsks(ctx context.Context, pane string) bool {
-	res, err := h.Read(ctx, pane, "detection", "text", 0)
-	if err != nil {
-		return false
-	}
-	return screenAsks(res.Text)
-}
-
-// screenAsks: a menu with a key hint ("Enter to confirm · Esc to cancel") or
-// numbered options, at the bottom of the screen. An idle prompt ("❯ Try …")
-// over a status line is neither, and nor is a dialog an agent quoted in its
-// transcript, which has more conversation and the input box below it.
-func screenAsks(screen string) bool {
-	a := parseApproval(screen)
-	return len(a.Choices) >= 2 && (a.Hint != "" || a.Choices[0].Text != "") && a.after <= maxBelowMenu
-}
-
-// maxBelowMenu: a live dialog has at most a footer or status line or two
-// under its options (agy: "auto · Gemini 4 Carbon · high").
-const maxBelowMenu = 4

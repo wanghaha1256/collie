@@ -6,7 +6,6 @@ import (
 	"log"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,17 +16,37 @@ import (
 // so they can be read and continued later.
 
 type Ended struct {
-	ID      string    `json:"id"`
-	Kind    string    `json:"kind"` // claude | codex | agy
-	Machine string    `json:"machine,omitempty"`
-	Cwd     string    `json:"cwd"`
-	Title   string    `json:"title,omitempty"`
-	Name    string    `json:"name,omitempty"`
-	Session string    `json:"session"`
-	Ended   time.Time `json:"ended"`
+	ID          string    `json:"id"`
+	Kind        string    `json:"kind"` // claude | codex | agy
+	Machine     string    `json:"machine,omitempty"`
+	Cwd         string    `json:"cwd"`
+	Title       string    `json:"title,omitempty"`
+	Name        string    `json:"name,omitempty"`
+	IsRouter    *bool     `json:"is_router,omitempty"` // nil for records written before roles were stored
+	Session     string    `json:"session"`
+	Ended       time.Time `json:"ended"`
+	HumanAt     time.Time `json:"human_at,omitzero"` // the human's last message in it, else its start
+	Scheduled   bool      `json:"scheduled,omitempty"`
+	Pinned      bool      `json:"pinned,omitempty"`
+	WorkerOwned bool      `json:"-"`
+	StopReason  string    `json:"stop_reason,omitempty"`
+
+	WorkerCreatedAt time.Time `json:"worker_created_at,omitzero"`
+
+	// Terminal tail metadata. The tail text itself is fetched on demand from
+	// /api/history/{id}/tail; old records without a tail leave these zero.
+	TailCapturedAt time.Time `json:"tail_captured_at,omitzero"`
+	TailReason     string    `json:"tail_reason,omitempty"`
+	TailLines      int       `json:"tail_lines,omitempty"`
 }
 
 const maxEnded = 40
+
+const (
+	endedTranscriptRoleHeader = "X-Collie-Ended-Transcript"
+	endedTranscriptOrdinary   = "ordinary"
+	endedTranscriptRouter     = "router"
+)
 
 var history = struct {
 	sync.Mutex
@@ -57,14 +76,30 @@ func (s *Server) saveHistory() {
 }
 
 func (s *Server) remember(e *Ended) {
+	s.archiveEndingsMu.Lock()
+	defer s.archiveEndingsMu.Unlock()
+	if until := s.archiveEndings[sessionKey(e.Machine, externalKinds[e.Kind], e.Session)]; time.Now().Before(until) {
+		return
+	}
+	s.recordStopped(e)
 	history.Lock()
 	defer history.Unlock()
 	s.loadHistory()
 	kept := history.list[:0]
 	for _, x := range history.list {
-		if !(x.Kind == e.Kind && x.Session == e.Session && x.Machine == e.Machine) {
-			kept = append(kept, x)
+		if x.Kind == e.Kind && x.Session == e.Session && x.Machine == e.Machine {
+			// A later detection of the same closure must not overwrite an
+			// authoritative reason (hibernation, runtime error) or the real
+			// close time; the detection timestamp is only fleet sampling lag.
+			if e.StopReason == "" {
+				e.StopReason = x.StopReason
+			}
+			if !x.Ended.IsZero() && x.Ended.Before(e.Ended) {
+				e.Ended = x.Ended
+			}
+			continue
 		}
+		kept = append(kept, x)
 	}
 	e.ID = randomToken()[:10]
 	history.list = append([]*Ended{e}, kept...)
@@ -72,6 +107,51 @@ func (s *Server) remember(e *Ended) {
 		history.list = history.list[:maxEnded]
 	}
 	s.saveHistory()
+	s.pruneTerminalTails(history.list)
+}
+
+func (e *Ended) isRouter() bool {
+	if e.IsRouter != nil {
+		return *e.IsRouter
+	}
+	return e.Name == routerName
+}
+
+func (s *Server) endedTranscriptRole(kind, session, machine string) string {
+	if s.sup == nil || session == "" {
+		return ""
+	}
+	if kind == "antigravity" {
+		kind = "agy"
+	}
+	history.Lock()
+	s.loadHistory()
+	var ended *Ended
+	for _, e := range history.list {
+		if e.Kind == kind && e.Session == session && e.Machine == machine {
+			ended = e
+			break
+		}
+	}
+	history.Unlock()
+	if ended == nil {
+		return ""
+	}
+	if ended.isRouter() || ended.Cwd != "" && ended.Cwd == s.sup.routerCwd(machine) {
+		return endedTranscriptRouter
+	}
+	return endedTranscriptOrdinary
+}
+
+func (s *Server) ordinaryExternalTranscript(e *External) bool {
+	return e.Cwd != "" && !s.isWorkbenchRouterDir(e.Cwd) && !s.isWorkbenchRouterDir(e.startDir) &&
+		s.endedTranscriptRole(e.Kind, e.Session, "") != endedTranscriptRouter
+}
+
+func (s *Server) rememberRouter(e *Ended) {
+	isRouter := true
+	e.IsRouter = &isRouter
+	s.remember(e)
 }
 
 // forgetSession drops a session that is live again (it was continued).
@@ -88,69 +168,32 @@ func (s *Server) forgetSession(kind, machine, session string) {
 	if len(kept) != len(history.list) {
 		history.list = kept
 		s.saveHistory()
+		if key, ok := terminalTailKey(machine, kind, session); ok {
+			s.deleteTerminalTail(key)
+		}
 	}
 }
 
-// watchEndings polls the fleet and records agents that went away.
-func (s *Server) watchEndings(ctx context.Context) {
-	type seen struct {
-		Ended
-		missed int
+func (s *Server) endedAgent(a AgentView, kind string, previous *Ended) Ended {
+	owned := false
+	var workerCreatedAt time.Time
+	reason := ""
+	if s.sup != nil {
+		s.sup.mu.Lock()
+		w := s.sup.st.Workers[a.Name]
+		owned = w != nil && w.PaneID == a.PaneID && w.Machine == a.Machine && (w.Session == "" || w.Session == a.Session)
+		if owned {
+			workerCreatedAt = w.CreatedAt
+			if w.RuntimeError {
+				reason = "runtime_error"
+			}
+		}
+		s.sup.mu.Unlock()
 	}
-	prev := map[string]*seen{}
-	tick := time.NewTicker(3 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-		c, cancel := context.WithTimeout(ctx, 8*time.Second)
-		st := s.state(c)
-		cancel()
-		if !st.OK {
-			continue
-		}
-		online := map[string]bool{"": true}
-		for _, m := range st.Machines {
-			if m.Online {
-				online[m.ID] = true
-			}
-		}
-		now := map[string]bool{}
-		for _, a := range st.Agents {
-			now[a.PaneID] = true
-			// Collie's own session isn't one to reopen; its name can lag behind
-			// after a restart, its workspace label doesn't.
-			if a.Name == routerName || a.WorkspaceLabel == routerLabel || a.Name == dreamName || a.WorkspaceLabel == dreamLabel || a.Session == "" {
-				delete(prev, a.PaneID)
-				continue
-			}
-			kind := a.Kind
-			if kind == "antigravity" {
-				kind = "agy"
-			}
-			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: a.Topic, Name: a.Name, Session: a.Session}}
-			s.forgetSession(kind, a.Machine, a.Session)
-		}
-		for id, p := range prev {
-			if now[id] {
-				continue
-			}
-			if !online[p.Machine] {
-				continue // the machine went away, not the agent
-			}
-			// Two misses in a row: herdr can briefly drop an agent while it restarts.
-			if p.missed++; p.missed < 2 {
-				continue
-			}
-			delete(prev, id)
-			e := p.Ended
-			e.Ended = time.Now()
-			s.remember(&e)
-		}
+	if workerCreatedAt.IsZero() && previous != nil && previous.Name == a.Name {
+		workerCreatedAt = previous.WorkerCreatedAt
 	}
+	return Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: a.Topic, Name: a.Name, IsRouter: &a.IsRouter, Session: a.Session, HumanAt: a.HumanAt, WorkerCreatedAt: workerCreatedAt, WorkerOwned: owned, StopReason: reason}
 }
 
 func (s *Server) listHistory(w http.ResponseWriter, r *http.Request) {
@@ -158,8 +201,66 @@ func (s *Server) listHistory(w http.ResponseWriter, r *http.Request) {
 	s.loadHistory()
 	list := append([]*Ended{}, history.list...)
 	history.Unlock()
+	list = s.withoutArchived(list)
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Ended.After(list[j].Ended) })
-	writeJSON(w, 200, map[string]any{"sessions": list})
+	keys := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, e := range list {
+		if k, ok := terminalTailKey(e.Machine, e.Kind, e.Session); ok && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	tails := s.terminalTailMetas(keys)
+	pins := map[string]map[string]bool{}
+	scheds := map[string]map[string]bool{}
+	localClaude := map[string]map[string]bool{}
+	out := make([]*Ended, len(list))
+	for i, e := range list {
+		cp := *e
+		if cp.Session != "" {
+			switch cp.Kind {
+			case "codex":
+				p, ok := pins[cp.Machine]
+				if !ok {
+					p = s.pinnedOn(cp.Machine)
+					pins[cp.Machine] = p
+				}
+				cp.Pinned = p[cp.Session]
+				sc, ok := scheds[cp.Machine]
+				if !ok {
+					sc = s.scheduledOn(cp.Machine)
+					scheds[cp.Machine] = sc
+				}
+				cp.Scheduled = sc[cp.Session]
+			case "claude":
+				if cp.Machine == "" {
+					m, ok := localClaude[cp.Cwd]
+					if !ok {
+						m = claudeScheduledIn(cp.Cwd)
+						localClaude[cp.Cwd] = m
+					}
+					cp.Scheduled = m[cp.Session]
+				} else {
+					sc, ok := scheds[cp.Machine]
+					if !ok {
+						sc = s.scheduledOn(cp.Machine)
+						scheds[cp.Machine] = sc
+					}
+					cp.Scheduled = sc[cp.Session]
+				}
+			}
+		}
+		if k, ok := terminalTailKey(cp.Machine, cp.Kind, cp.Session); ok {
+			if meta, ok := tails[k]; ok {
+				cp.TailCapturedAt = meta.CapturedAt
+				cp.TailReason = meta.Reason
+				cp.TailLines = meta.Lines
+			}
+		}
+		out[i] = &cp
+	}
+	writeJSON(w, 200, map[string]any{"sessions": out})
 }
 
 func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
@@ -167,14 +268,22 @@ func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
 	history.Lock()
 	s.loadHistory()
 	kept := history.list[:0]
+	var removed *Ended
 	for _, x := range history.list {
 		if x.ID != id {
 			kept = append(kept, x)
+		} else {
+			removed = x
 		}
 	}
 	history.list = kept
 	s.saveHistory()
 	history.Unlock()
+	if removed != nil {
+		if key, ok := terminalTailKey(removed.Machine, removed.Kind, removed.Session); ok {
+			s.deleteTerminalTail(key)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -189,34 +298,73 @@ func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "bad session"})
 		return
 	}
-	path, format := s.findTranscript(kind, "id", session, "", s.expand(q.Get("cwd")))
+	cwd := s.expand(q.Get("cwd"))
+	path, format := s.findTranscript(kind, "id", session, "", cwd)
 	if path == "" {
 		writeJSON(w, 404, map[string]any{"error": "这台电脑上找不到这个会话的记录了"})
 		return
 	}
+	role := s.endedTranscriptRole(kind, session, "")
+	if s.node {
+		// Only the Hub's machine tunnel serves this route on a node.
+		role = r.Header.Get(endedTranscriptRoleHeader)
+	}
+	ordinary := role == endedTranscriptOrdinary
 	if before := queryOffset(r); before > 0 {
-		writeEarlier(w, path, format, before)
+		writeEarlier(w, r, path, format, before, ordinary, cwd)
 		return
 	}
-	tr := newTranscript(path, format)
-	tr.openTail()
-	writeJSON(w, 200, map[string]any{"messages": tr.view(), "earlier": tr.earlierCursor()})
-}
-
-// earlierPage is how many older messages one "load earlier" brings.
-const earlierPage = 120
-
-func queryOffset(r *http.Request) int64 {
-	n, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	return n
-}
-
-func writeEarlier(w http.ResponseWriter, path, format string, before int64) {
-	msgs, cursor := earlierMessages(path, format, before, earlierPage)
-	if msgs == nil {
-		msgs = []*Message{}
+	tr := newTranscript(transcriptPath(path, format), format)
+	tr.ordinary = ordinary
+	tr.setTurnCwd(cwd)
+	if q.Get("stream") == "1" {
+		s.streamTranscript(w, r, tr)
+		return
 	}
-	writeJSON(w, 200, map[string]any{"messages": msgs, "earlier": cursor})
+	if err := tr.load(r.Context(), nil, true); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "读取会话记录失败"})
+		return
+	}
+	if q.Get("activity") == "1" {
+		writeJSON(w, 200, tr.activity())
+		return
+	}
+	page, _ := tr.publicPage()
+	writeJSON(w, 200, page)
+}
+
+type transcriptPage struct {
+	Messages   []*Message `json:"messages"`
+	Earlier    int64      `json:"earlier"`
+	Generation string     `json:"generation,omitempty"`
+	Plan       []planStep `json:"plan"`
+}
+
+func (s *Server) streamTranscript(w http.ResponseWriter, r *http.Request, tr *transcript) {
+	f, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, 500, map[string]string{"error": "无法读取会话进度"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	enc := json.NewEncoder(w)
+	send := func(frame any) {
+		if err := enc.Encode(frame); err != nil {
+			log.Printf("collie: send transcript: %v", err)
+			return
+		}
+		f.Flush()
+	}
+	if err := tr.load(r.Context(), func(p transcriptProgress) {
+		send(map[string]any{"progress": p})
+	}, true); err != nil {
+		send(map[string]string{"error": "读取会话记录失败"})
+		return
+	}
+	page, _ := tr.publicPage()
+	send(page)
 }
 
 // externalEarlier: older messages of a session running elsewhere on this computer.
@@ -226,7 +374,7 @@ func (s *Server) externalEarlier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "这个会话没有记录"})
 		return
 	}
-	writeEarlier(w, e.path, e.format, queryOffset(r))
+	writeEarlier(w, r, e.path, e.format, queryOffset(r), s.ordinaryExternalTranscript(e), s.expand(e.Cwd))
 }
 
 // paneEarlier: older messages of the agent in a herdr pane.
@@ -237,8 +385,12 @@ func (s *Server) paneEarlier(w http.ResponseWriter, r *http.Request) {
 	var info struct {
 		Agent agentDetail `json:"agent"`
 	}
-	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil || info.Agent.Agent == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent"})
+	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil && !notFound(err) {
+		writeJSON(w, 503, map[string]string{"error": "暂时无法读取这个窗格"})
+		return
+	}
+	if info.Agent.Agent == nil {
+		writeJSON(w, 404, map[string]string{"error": "这个窗格里没有 agent", "code": "pane_agent_gone"})
 		return
 	}
 	tr := s.transcriptFor(id, id, info.Agent, map[string]*transcript{})
@@ -246,5 +398,5 @@ func (s *Server) paneEarlier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "这个 agent 没有会话记录"})
 		return
 	}
-	writeEarlier(w, tr.path, tr.format, queryOffset(r))
+	writeEarlier(w, r, tr.path, tr.format, queryOffset(r), tr.ordinary, tr.turnScope.cwd)
 }

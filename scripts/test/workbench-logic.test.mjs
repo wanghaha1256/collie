@@ -1,0 +1,520 @@
+import { readAppSource } from "./app-source.cjs";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const hour = 60 * 60 * 1000;
+const day = 24 * hour;
+
+function loadWorkbench(files, globals = {}) {
+  const context = vm.createContext({ window: {}, ...globals });
+  for (const file of files) {
+    const source = new URL(`../../web/workbench-${file}.js`, import.meta.url);
+    vm.runInContext(readFileSync(source, "utf8"), context, { filename: source.pathname });
+  }
+  return context.window;
+}
+
+test("Today classifies pending decisions, reviews, timers and errors in time order", () => {
+  const { collieWorkbenchTodayData } = loadWorkbench(["text", "today-data"]);
+  const now = new Date(2026, 10, 30, 12);
+  const at = (hours) => new Date(now.getTime() + hours * hour).toISOString();
+  const snapshot = {
+    pending: [
+      { id: "gated", summary: "检查配置", at: at(-4), options: ["继续"] },
+      { id: "snoozed", summary: "最近部署", at: at(-4) },
+      { id: "due", summary: "确认提醒", at: at(-4) },
+      { id: "done", summary: "处理报告", at: at(-4) },
+    ],
+    entries: [
+      { id: "asked", ref: "worker", role: "event", text: "Worker 请求确认", at: at(-3), ask: { pane: "p1" } },
+      { id: "settled", role: "collie", text: "可以继续吗？", options: ["可以"], at: at(-2) },
+      { id: "answer", role: "user", at: at(-1), re: { entry: "settled" } },
+      { id: "e42", role: "event", text: "部署失败", tone: "error", at: at(0) },
+      { id: "removed", role: "event", text: "已删除的错误", tone: "error", at: at(0), removed: true },
+    ],
+    workers: [{ name: "worker", status: "blocked" }],
+    triageReview: {
+      snoozed: { state: "snoozed", at: now.getTime() + hour },
+      due: { state: "snoozed", at: now.getTime() - 1 },
+      done: { state: "done", at: now.getTime() - 1.5 * hour },
+    },
+  };
+  const timers = [
+    { id: "m1", enabled: false, text: "已触发的定时", last_run: at(-2), next_run: at(1) },
+    { enabled: true, text: "定时检查：按 /data/config/check.md 处理", next_run: at(2) },
+  ];
+  const result = collieWorkbenchTodayData.agendaItems(snapshot, timers, now);
+  assert.equal(result.active, 3);
+  assert.deepEqual(Array.from(result.ordered, ({ kind, title }) => [kind, title]), [
+    ["need", "检查配置"],
+    ["need", "Worker 请求确认"],
+    ["done", "已触发的定时"],
+    ["done", "处理报告"],
+    ["done", "可以继续吗？"],
+    ["need", "确认提醒"],
+    ["alert", "部署失败"],
+    ["snoozed", "最近部署"],
+    ["event", "定时检查"],
+  ]);
+  assert.equal(result.ordered.find((row) => row.kind === "alert").href, "#/collie?entry=e42");
+  assert.equal(result.ordered.find((row) => row.title === "已触发的定时").href, "#/auto");
+  const due = result.ordered.find((row) => row.id === "due");
+  assert.equal(due.href, "#/wb/_/item/due");
+  assert.equal(due.actionHref, "#/d/due");
+  assert.equal(result.pending.get("due").review, undefined);
+  assert.equal(result.pending.get("done").review.state, "done");
+  assert.equal(result.pending.get("snoozed").review.state, "snoozed");
+});
+
+test("Today keeps routine timers on the timeline and surfaces failures and decisions", () => {
+  const wb = loadWorkbench(["text", "today-data", "today-status"]);
+  wb.collieWorkbenchShell = { inboxPath: "#/auto/inbox", messagesPath: "#/wb/_/messages" };
+  const now = new Date(2026, 10, 30, 12);
+  const at = now.toISOString();
+  const state = {
+    workers: [],
+    pending: [{ id: "e8", summary: "定时结果待确认", at }],
+    entries: [{ id: "e9", role: "event", tone: "error", text: "定时执行出错", at }],
+  };
+  const timers = [
+    { enabled: true, next_run: at, text: "正常预定时" },
+    { enabled: false, last_run: at, text: "正常已触发" },
+  ];
+  const { ordered: rows, pending } = wb.collieWorkbenchTodayData.agendaItems(state, timers, now);
+  assert.ok(rows.some((row) => row.title === "正常预定时" && row.kind === "event"));
+  assert.ok(rows.some((row) => row.title === "正常已触发" && row.kind === "done"));
+  const html = wb.collieWorkbenchTodayStatus.render({
+    esc: (value) => String(value), ico: () => "", rows, pending, state, now, outcomes: [],
+  });
+  assert.doesNotMatch(html, /正常预定时|正常已触发/);
+  assert.match(html, /#\/wb\/_\/item\/e8/);
+  assert.match(html, /定时结果待确认/);
+  assert.match(html, /#\/collie\?entry=e9/);
+  assert.match(html, /定时执行出错/);
+});
+
+function loadWorkbenchActivity(globals) {
+  const source = readAppSource();
+  const start = source.indexOf("  function workbenchActivity(");
+  const end = source.indexOf("  function workbenchInboxAttention(", start);
+  assert.ok(start >= 0 && end > start);
+  const ctx = vm.createContext(globals);
+  vm.runInContext(source.slice(start, end), ctx);
+  return ctx.workbenchActivity;
+}
+
+test("Today uses persisted progress outside chat history and prefers a newer report in the same run", () => {
+  const created = "2026-11-30T08:00:00Z";
+  const reportAt = "2026-11-30T09:00:00Z";
+  const worker = { name: "check", created_at: created, status: "working" };
+  const sup = { workers: [worker], entries: [] };
+  const activity = loadWorkbenchActivity({
+    sup, state: { agents: [] }, ext: [], STATUS_LABEL: { working: "工作中" },
+    liveWorkerPane: () => ({ pane_id: "p1" }), workerStatus: (w) => w.status,
+    workingStatus: (status) => status === "working", workerLabel: (w) => w.name,
+    panePresentation: () => ({ sub: "会话" }), workerHref: (_, pane) => "#/p/" + pane,
+  });
+  const saved = { check: { created_at: created, task: "核对配置", last_report: "已通过首轮核对", report_at: reportAt } };
+  let [row] = activity(saved);
+  assert.equal(row.title, "核对配置");
+  assert.equal(row.detail, "已通过首轮核对");
+  assert.equal(row.at, reportAt);
+  assert.equal(row.href, "#/p/p1");
+
+  sup.entries = [{ role: "event", tone: "done", ref: "check", text: "check 回报：开始回归", at: "2026-11-30T10:00:00Z" }];
+  [row] = activity(saved);
+  assert.equal(row.detail, "开始回归");
+
+  worker.created_at = "2026-11-30T11:00:00Z";
+  [row] = activity(saved);
+  assert.equal(row.title, "check");
+  assert.equal(row.detail, "会话");
+});
+
+test("Today activity hides the local Router and keeps workers and other sessions", () => {
+  const activity = loadWorkbenchActivity({
+    sup: { workers: [{ name: "check", status: "working" }], entries: [] },
+    state: { agents: [
+      { pane_id: "router", is_router: true, status: "working", kind: "codex", session: "router-session" },
+      { pane_id: "other-pane", status: "working" },
+      { pane_id: "remote-router", is_router: true, hub: "remote", status: "working" },
+    ] },
+    ext: [{ id: "router-record", kind: "codex", session: "router-session", status: "working", live: true }],
+    STATUS_LABEL: { working: "工作中" },
+    liveWorkerPane: () => ({ pane_id: "worker-pane" }), workerStatus: (w) => w.status,
+    workerLabel: (w) => w.name, workerHref: (_, pane) => "#/p/" + pane,
+    workingStatus: (status) => status === "working", isLocalRouter: (pane) => pane.is_router && !pane.hub,
+    panePresentation: (pane) => ({ name: pane.pane_id, sub: "会话" }),
+    readOnlyHidden: () => false, markKey: (machine, kind, id) => `${machine || ""}|${kind}|${id}`,
+  });
+  assert.deepEqual(Array.from(activity(), (row) => row.href), ["#/p/worker-pane", "#/p/other-pane", "#/p/remote-router"]);
+});
+
+test("Today keeps running sessions with the same ID from different agent kinds", () => {
+  const activity = loadWorkbenchActivity({
+    sup: { workers: [{ name: "check", kind: "codex", session: "shared", status: "idle" }], entries: [] },
+    state: { agents: [] },
+    ext: [
+      { id: "duplicate", kind: "codex", session: "shared", status: "working", live: true },
+      { id: "other-agent", kind: "claude", session: "shared", status: "working", live: true, app: "桌面" },
+    ],
+    marks: {}, STATUS_LABEL: { working: "工作中" },
+    liveWorkerPane: () => null, workerStatus: (w) => w.status,
+    workingStatus: (status) => status === "working", readOnlyHidden: () => false,
+    markKey: (machine, kind, id) => `${machine || ""}|${kind}|${id}`,
+    extName: (session) => session.id,
+  });
+  assert.deepEqual(Array.from(activity(), (row) => row.href), ["#/x/other-agent"]);
+});
+
+test("Today distinguishes recorded outcomes from progress and a planned release", () => {
+  const { collieWorkbenchTodayData } = loadWorkbench(["text", "today-data"]);
+  const start = new Date(2026, 10, 30);
+  const end = new Date(2026, 11, 1);
+  const at = (hours) => new Date(start.getTime() + hours * hour).toISOString();
+  const state = {
+    workers: [{ name: "pages", status: "working", created_at: at(8) }],
+    pending: [{ id: "e5" }],
+    entries: [
+      { id: "e1", role: "event", tone: "done", ref: "pages", at: at(9), text: "pages 回报：正在跑回归" },
+      { id: "e2", role: "collie", at: at(10), text: "计划发布 v2.1，等待验收" },
+      { id: "e3", role: "collie", at: at(11), text: "结论：排序必须稳定。\n确认了两个边界场景。" },
+      { id: "e4", role: "collie", at: at(14), text: "v2.1 已上线，验收通过。" },
+      { id: "e5", role: "collie", at: at(15), text: "结论：可以上线吗？" },
+      { id: "e6", role: "collie", at: at(16), text: "v2.2 已部署到测试环境。" },
+      { id: "e7", role: "collie", at: at(13), text: "已发布 v2.1 软件包。" },
+    ],
+  };
+  const closed = [{
+    name: "tasks/done/docs.md", text: "# 发布说明\n旧描述", detail: "已由值班人归档。", closed_at: at(12), mod: at(-3),
+  }];
+  const results = collieWorkbenchTodayData.outcomeItems(state, closed, start, end);
+  assert.deepEqual(Array.from(results, ({ tag, href }) => [tag, href]), [
+    ["已上线", "#/collie?entry=e4"],
+    ["已发布", "#/collie?entry=e7"],
+    ["已结案", "#/auto/memory?file=tasks%2Fdone%2Fdocs.md"],
+    ["结论", "#/collie?entry=e3"],
+  ]);
+  assert.equal(results[2].detail, "已由值班人归档。");
+});
+
+test("Today renders an empty archive and ignores outcomes without text", () => {
+  const { collieWorkbenchTodayData } = loadWorkbench(["text", "today-data"]);
+  const start = new Date(2026, 10, 30);
+  const end = new Date(2026, 11, 1);
+  const at = new Date(start.getTime() + hour).toISOString();
+  const state = {
+    pending: [],
+    workers: [{ name: "check", task: "旧任务提示", status: "done", created_at: start.toISOString() }],
+    entries: [
+      { id: "e1", role: "collie", at },
+      { id: "e2", role: "event", tone: "done", ref: "check", at, text: null },
+      { id: "e3", role: "event", tone: "done", ref: "check", at, text: "check 回报：验收已完成\n回归通过" },
+    ],
+  };
+  const files = [{ name: "tasks/done/empty.md", mod: at, text: null }];
+  assert.deepEqual(Array.from(collieWorkbenchTodayData.outcomeItems(state, files, start, end),
+    ({ title, detail }) => [title, detail]), [["empty", ""], ["验收已完成", "回归通过"]]);
+});
+
+test("snooze offers future times only", () => {
+  const { collieWorkbenchTools } = loadWorkbench(["tools"]);
+  const monday = new Date(2026, 10, 30, 18);
+  const options = (now) => Array.from(collieWorkbenchTools.snoozeOptions(now), (option) => Array.from(option));
+  assert.deepEqual(options(monday), [
+    ["一小时后", new Date(2026, 10, 30, 19).getTime()],
+    ["今晚", new Date(2026, 10, 30, 20).getTime()],
+    ["明早", new Date(2026, 11, 1, 9).getTime()],
+    ["周六", new Date(2026, 11, 5, 9).getTime()],
+  ]);
+  assert.deepEqual(options(new Date(2026, 10, 30, 20)).map(([label]) => label), [
+    "一小时后", "明早", "周六",
+  ]);
+});
+
+test("workbench readouts count visible unread conversations, today-only data and active tasks", () => {
+  const now = new Date(2026, 10, 30, 12).getTime();
+  const Clock = class extends Date { static now() { return now; } };
+  const { collieWorkbenchReadouts, collieWorkbenchShell } = loadWorkbench(["shell", "readouts"], { Date: Clock });
+  const { project } = collieWorkbenchReadouts.mount({});
+  const modules = [
+    { id: "inbox", url: "auto:inbox" },
+    { id: "inbox-alias", url: "auto:inbox" },
+    { id: "timers", url: "auto:timers" },
+    { id: "events", url: "auto:events" },
+    { id: "devices", url: "devices:machines" },
+  ].map((m) => ({ ...m, kind: "link", group: "work" }));
+  const at = (delta) => new Date(now + delta).toISOString();
+  const projected = project({ groups: [{ id: "work" }], modules }, {
+    inbox: { convs: [{ unread: 2 }, { unread: 4 }, { unread: 0 }, { unread: 3, muted: true }, { unread: 4, hidden: true }] },
+    timers: [{ enabled: true, next_run: at(hour) }, { enabled: false, next_run: at(hour) }, { enabled: true, next_run: at(day) }],
+    entries: [
+      { role: "event", tone: "error", at: at(-hour) },
+      { role: "event", tone: "error", at: at(-day) },
+      { role: "event", tone: "error", at: at(-hour), removed: true },
+    ],
+    machines: [{ online: true }, { online: false }, {}],
+    workers: [{ status: "working" }, { status: "working", ended: true }, { status: "waiting" }, { status: "blocked" }],
+    pending: [{ id: "ready" }, { id: "due" }, { id: "waiting" }, { id: "done" }],
+    triageReview: {
+      due: { state: "snoozed", at: now },
+      waiting: { state: "snoozed", at: now + hour },
+      done: { state: "done", at: now - hour },
+    },
+    router: { context: 42 },
+  });
+  assert.equal(projected.inbox.unread, 2);
+  assert.equal(projected.collie.pending, 2);
+  assert.equal(projected.collie.running, 2);
+  assert.equal(projected.collie.context, 42);
+  assert.deepEqual(Array.from(projected.metrics.work, ({ label, value, tone }) => [label, value, tone]), [
+    ["未读会话", "2", undefined], ["今日定时", "1", undefined],
+    ["今日错误", "1", "bad"], ["电脑在线", "1/2", "warn"],
+  ]);
+  assert.equal(projected.moduleMetrics["inbox-alias"].value, "2");
+  assert.equal(projected.moduleMetrics["inbox-alias"].href, collieWorkbenchShell.inboxPath);
+  assert.equal(projected.moduleMetrics["inbox-alias"].linkKey, undefined);
+});
+
+test("workbench shows extension readiness while home feeds are still loading", async () => {
+  const { collieWorkbenchReadouts } = loadWorkbench(["shell", "readouts"], {
+    AbortController, setInterval: () => 1, clearInterval() {},
+  });
+  const calls = [];
+  const feed = { records: { text: "地点记录 0 条 · 轨迹 0 个", empty: true } };
+  const extensions = { "smart-home": { text: "原生视图已就绪" } };
+  let finishFeed;
+  const pendingFeed = new Promise((resolve) => { finishFeed = resolve; });
+  const { project, open, close } = collieWorkbenchReadouts.mount({
+    async api(path) {
+      calls.push(path);
+      if (path === "/api/wb/home-summaries?source=extension") return { summaries: extensions };
+      if (path === "/api/wb/home-summaries?source=feed") return pendingFeed;
+      return {
+        state: "ready",
+        view: {
+          summary: "设备均在线",
+          sections: [{ rows: [{ kind: "metric", label: "在线", value: "5" }] }],
+        },
+      };
+    },
+  });
+  const cfg = {
+    groups: [{ id: "life" }],
+    modules: [
+      { id: "records", group: "life", kind: "web", summary: "本周 3 处" },
+      { id: "smart-home", group: "life", kind: "web" },
+      { id: "home", group: "life", kind: "extension", ext_view: { state: "ready", capabilities: ["render"] } },
+      { id: "private", group: "life", kind: "extension", sensitive: true, ext_view: { state: "ready", capabilities: ["render"] } },
+    ],
+  };
+  assert.deepEqual({ ...project(cfg).moduleSummaries }, {});
+  open(cfg);
+  assert.deepEqual(calls, ["/api/wb/home/render"]);
+  open(cfg, true);
+  await new Promise(setImmediate);
+  assert.deepEqual({ ...project(cfg).moduleSummaries }, extensions);
+  finishFeed({ summaries: feed });
+  await new Promise(setImmediate);
+  const result = project(cfg);
+  assert.deepEqual({ ...result.moduleSummaries }, { ...feed, ...extensions });
+  assert.deepEqual(Array.from(result.metrics.life, ({ label, value }) => [label, value]), [["在线", "5"]]);
+  close();
+  assert.deepEqual({ ...project(cfg).moduleSummaries }, {});
+});
+
+test("workbench refreshes only when a home summary source changes", async () => {
+  let now = 0, changes = 0;
+  const Clock = class extends Date { static now() { return now; } };
+  const { collieWorkbenchReadouts } = loadWorkbench(["shell", "readouts"], {
+    Date: Clock, AbortController, setInterval: () => 1,
+    console: { warn() {} },
+  });
+  let feed = { records: { text: "地点记录", empty: true }, tracks: { text: "轨迹" } };
+  const { open, project } = collieWorkbenchReadouts.mount({
+    async api(path) {
+      if (path.endsWith("source=extension")) return { summaries: { home: { text: "已就绪" } } };
+      if (!feed) throw new Error("feed unavailable");
+      return { summaries: structuredClone(feed) };
+    },
+    onChange: () => { changes++; },
+  });
+  const cfg = {};
+  async function poll() {
+    changes = 0;
+    open(cfg, true);
+    await new Promise(setImmediate);
+    now += 30_000;
+    return changes;
+  }
+  assert.equal(await poll(), 2);
+  feed = { tracks: { text: "轨迹", empty: false }, records: { text: "地点记录", empty: true } };
+  assert.equal(await poll(), 0);
+  feed.records.empty = false;
+  assert.equal(await poll(), 1);
+  feed.records.text = "新地点记录";
+  assert.equal(await poll(), 1);
+  feed = { ...feed, route: feed.tracks };
+  delete feed.tracks;
+  assert.equal(await poll(), 1);
+  feed = null;
+  assert.equal(await poll(), 1);
+  assert.deepEqual({ ...project(cfg).moduleSummaries }, { home: { text: "已就绪" } });
+  assert.equal(await poll(), 0);
+  feed = {};
+  assert.equal(await poll(), 0);
+});
+
+test("triage records prune expired entries, restore prior marks and ignore stale undo", async () => {
+  let now = new Date(2026, 10, 30, 12).getTime();
+  const Clock = class extends Date { static now() { return now; } };
+  const { collieWorkbenchTools } = loadWorkbench(["tools"], { Date: Clock });
+  const earlier = { state: "snoozed", at: now + hour };
+  let records = {
+    expired: { state: "done", at: now - 7 * day },
+    recent: { state: "done", at: now - 7 * day + 1 },
+    current: earlier,
+  };
+  const undo = [];
+  const tools = collieWorkbenchTools.mount({
+    $: () => ({ addEventListener() {} }),
+    viewport: { addEventListener() {} },
+    storage: { read: () => records, write: (next) => { records = next; } },
+    item: (id) => ({ id }),
+    active: () => true,
+    goHome() {},
+    refresh() {},
+    toast: (_text, _tone, { action }) => undo.push(action.onClick),
+  });
+  const done = (id) => tools.handleReview({ dataset: { wbItem: id, wbTriageAction: "done" } });
+  await done("current");
+  assert.equal(records.expired, undefined);
+  assert.equal(records.recent.state, "done");
+  assert.equal(records.current.state, "done");
+  undo[0]();
+  assert.equal(records.current, earlier);
+  assert.equal(records.expired, undefined);
+
+  await done("new");
+  const staleUndo = undo.at(-1);
+  now += 1;
+  await done("new");
+  staleUndo();
+  assert.equal(records.new.at, now);
+});
+
+test("the assistant reads this page, suggests a question and sends only after submission", async () => {
+  const { collieWorkbenchTools } = loadWorkbench(["text", "tools"], {
+    AbortController, crypto: globalThis.crypto, setTimeout: () => 0, clearTimeout() {},
+    document: { createElement: () => make() },
+  });
+  const nodes = new Map();
+  const make = () => ({
+    listeners: new Map(),
+    addEventListener(type, fn) { this.listeners.set(type, fn); },
+    show() { this.open = true; this.presentation = "side"; },
+    showModal() { this.open = true; this.presentation = "modal"; },
+    close() { this.open = false; this.listeners.get("close")?.(); },
+    focus() { this.focused = true; },
+    scrollIntoView() {},
+    replaceChildren() {},
+    append() {},
+    querySelector: (selector) => select(selector),
+  });
+  const select = (key) => {
+    if (!nodes.has(key)) nodes.set(key, make());
+    return nodes.get(key);
+  };
+  const dialog = select("#wb-assistant");
+  const trigger = select("[data-wb-assist]");
+  trigger.setAttribute = (name, value) => { trigger[name] = String(value); };
+  select("#wb-acts").querySelectorAll = () => [trigger];
+  const viewport = { matches: false, addEventListener: (type, fn) => select("viewport").listeners.set(type, fn) };
+  const source = { id: "books", title: "读书", kind: "web", sensitive: true, share: "off" };
+  const calls = [], toasts = [];
+  let current = source;
+  let response = { text: "旧接口全文", summary: "**本周读完两本**", read_at: "2026-11-30T13:00:00Z" };
+  const tools = collieWorkbenchTools.mount({
+    $: select, viewport, share: { off: "不给" }, ico: () => "", esc: (value) => String(value ?? ""),
+    storage: { read: () => ({}) },
+    module: () => current,
+    readable: (m) => !!m,
+    route: () => current?.id ?? "",
+    read: async (id, signal) => { calls.push(["read", id, signal]); return response; },
+    api: async (path, { body }) => {
+      if (!body) return { question: "测试问题", state: "queued", replies: [] };
+      assert.equal(path, "/api/wb/asks");
+      assert.match(body.client_id, /^[a-f0-9]{32}$/);
+      calls.push(["send", body.module ?? null, body.summary, body.question]);
+      return { id: `test-ask-${calls.length}`, state: "queued" };
+    },
+    toast: (message) => toasts.push(message),
+    busy() {},
+  });
+  await tools.openAssistant();
+  assert.equal(dialog.presentation, "side");
+  assert.equal(trigger["aria-expanded"], "true");
+  assert.equal(calls.length, 1);
+  assert.equal(select("#wb-assistant-preview").textContent, "本周读完两本");
+  assert.equal(select("#wb-assistant-sharing").textContent, "给 Agent · 不给（你仍可手动发送） · 敏感模块：只在你和 Collie 的对话里可读");
+  assert.match(select("time").textContent, /^读取于 /);
+  const suggestion = select("#wb-assistant-suggestion");
+  suggestion.listeners.get("click")({ currentTarget: suggestion });
+  assert.equal(select("#wb-assistant-question").value, "总结一下读书");
+  assert.equal(calls.length, 1);
+  const submit = dialog.listeners.get("submit");
+  await submit({ preventDefault() {} });
+  assert.deepEqual(calls[1], ["send", "books", "本周读完两本", "总结一下读书"]);
+  assert.equal(dialog.open, true);
+  assert.equal(select("#wb-assistant-sent").hidden, false);
+  assert.deepEqual(toasts, []);
+  current = { ...source, id: "other", title: "其他模块" };
+  response = { summary: "", data_at: "2026-11-30T08:00:00Z" };
+  await tools.syncPage(current);
+  assert.equal(dialog.open, true);
+  assert.equal(select("#wb-assistant-source").textContent, current.title);
+  assert.equal(select("#wb-assistant-sent").hidden, true);
+  assert.equal(select("#wb-assistant-question").value, "");
+  assert.equal(select("#wb-assistant-send").disabled, true);
+  assert.match(select("time").textContent, /^数据时间 /);
+  assert.equal(calls[0][2].aborted, true);
+  assert.deepEqual(calls[2].slice(0, 2), ["read", "other"]);
+  await tools.syncPage(current);
+  assert.equal(calls.length, 3);
+  tools.syncPage(null);
+  assert.equal(dialog.open, false);
+  assert.equal(trigger["aria-expanded"], "false");
+  assert.equal(calls[2][2].aborted, true);
+  tools.close();
+  viewport.matches = true;
+  response = { text: "旧接口全文", summary: "", data_at: "2026-11-30T08:00:00Z" };
+  await tools.openAssistant();
+  assert.equal(dialog.presentation, "modal");
+  assert.match(select("time").textContent, /^数据时间 /);
+  assert.equal(select("#wb-assistant-send").disabled, true);
+  current = { id: "other" };
+  select("#wb-assistant-question").value = "继续";
+  await submit({ preventDefault() {} });
+  assert.equal(calls.filter(([method]) => method === "send").length, 1);
+
+  tools.toggleAssistant();
+  assert.equal(dialog.open, false);
+  current = null;
+  await tools.openAssistant("先预填的问题");
+  assert.equal(select("#wb-assistant-source").textContent, "不附页面数据");
+  assert.equal(select("#wb-assistant-preview").hidden, true);
+  assert.equal(select("#wb-assistant-share").hidden, true);
+  assert.equal(select("#wb-assistant-question").value, "先预填的问题");
+  await tools.openAssistant("更新的问题");
+  await tools.syncPage(null);
+  assert.equal(dialog.open, true);
+  assert.equal(calls.filter(([method]) => method === "read").length, 3);
+  assert.equal(calls.filter(([method]) => method === "send").length, 1);
+  await submit({ preventDefault() {} });
+  assert.deepEqual(calls.at(-1), ["send", null, undefined, "更新的问题"]);
+  current = source;
+  tools.syncPage(current);
+  assert.equal(dialog.open, false);
+});

@@ -1,0 +1,476 @@
+collieApp.register(function* (shared) {
+  "use strict";
+  yield {
+    get holdChatQuoteRender() { return holdRender; },
+    get chatSelectionActive() { return chatSelectionActive; },
+    get chatTextAt() { return chatTextAt; },
+    get selectionWithin() { return selectionWithin; },
+  };
+
+  const app = document.querySelector("#app");
+  const excluded = "button, summary, input, textarea, select, .reply-write, .settled-block, .rich-card, .md-code-bar, .md-code-fold, .md-table-tools, .thumbs, .att";
+  const selectionGap = 108;
+  const pointerTimeout = 5000;
+  const bar = document.createElement("div");
+  bar.className = "qbar chat-quote-bar";
+  bar.hidden = true;
+  bar.setAttribute("role", "toolbar");
+  let lastSurface = null;
+  const syncQuoteBarText = (kind = lastSurface?.kind) => {
+    bar.setAttribute("aria-label", globalThis.CollieI18n?.t("chat.quoteBarAria") ?? "选中的原文");
+    // The main chat cannot quote to itself; external and managed surfaces get
+    // a direct route into the Collie main composer beside the local quote.
+    const toMain = kind && kind !== "super"
+      ? `<button type="button" data-quote-to-collie>${shared.ico("quote")}${globalThis.CollieI18n?.t("chat.quoteToMain") ?? "引用到 Collie 主会话"}</button>`
+      : "";
+    bar.innerHTML = `<button type="button" data-copy-fragment>${shared.ico("copy")}${globalThis.CollieI18n?.t("common.copy") ?? "复制"}</button><button type="button" class="q-main">${shared.ico("quote")}${globalThis.CollieI18n?.t("chat.quoteToInput") ?? "引用到输入框"}</button>${toMain}`;
+  };
+  syncQuoteBarText();
+  // onChange emits a {pref, lang} detail; wrap it so the detail object is
+  // never mistaken for a surface kind.
+  globalThis.CollieI18n?.onChange?.(() => syncQuoteBarText());
+  document.body.append(bar);
+  let pending = null;
+  let timer;
+  let touch;
+  let press;
+  let gestureTimer;
+  let dismissClick = false;
+  let skippedRender;
+  // Touch browsers send a compatibility click after pointerup. A bar action
+  // can switch views (quote to Collie) and tear the bar down, so that click
+  // would hit whatever occupies the same point in the new view and navigate
+  // somewhere unintended. Remember the release point and swallow that click.
+  const GHOST_CLICK_MS = 500;
+  const GHOST_CLICK_SLOP = 25;
+  let ghostClick = null;
+  const element = (node) => node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+
+  // One bar for every readable conversation surface. The main chat keeps its
+  // own selectable wrapper and chip composer; external and managed sessions
+  // quote at the message boundary and reuse their reply composer.
+  const SURFACES = [
+    { kind: "super", threadSel: "#super-thread", formSel: "#super-composer", selectable: ".chat-quote-body" },
+    { kind: "ext", threadSel: "#x-thread", formSel: "#x-composer", selectable: ".msg" },
+    { kind: "pane", threadSel: "#thread", formSel: "#composer", selectable: ".msg" },
+  ];
+  // Visibility rule lives here once; the pane thread scrolls itself while the
+  // other two scroll their .viewer.chatbg, so resolve the scroller per surface.
+  function* visibleSurfaces() {
+    for (const item of SURFACES) {
+      const thread = document.querySelector(item.threadSel);
+      if (thread && !thread.closest("[hidden]")) {
+        yield { ...item, thread, form: document.querySelector(item.formSel), scroller: shared.scroller(thread) };
+      }
+    }
+  }
+  const activeSurface = () => visibleSurfaces().next().value ?? null;
+  const surfaceOf = (node) => {
+    for (const surface of visibleSurfaces()) if (surface.thread.contains(node)) return surface;
+    return null;
+  };
+
+  // Whether a non-collapsed selection currently lives inside el. drawThread
+  // uses the same predicate so the redraw-suspension rule stays in one place.
+  function selectionWithin(el) {
+    const selection = getSelection();
+    return !!el && !!selection && !selection.isCollapsed && el.contains(selection.anchorNode);
+  }
+
+  function selectionRange() {
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const surface = activeSurface();
+    if (!surface) return null;
+    const range = selection.getRangeAt(0);
+    const body = element(range.startContainer)?.closest(surface.selectable);
+    return body && surface.thread.contains(body) && body.contains(range.endContainer)
+      ? { selection, range, body, surface } : null;
+  }
+
+  // Main-chat semantics stay exact: other modules ask about #super-thread only.
+  function chatSelectionActive() {
+    return selectionWithin(document.querySelector("#super-thread"));
+  }
+
+  // Hit the actual text line boxes, not the message or paragraph box: the
+  // gutter, bubble padding and line ends still use the whole-message hold.
+  // The main chat wraps text in .chat-quote-body; other surfaces' .msg is the
+  // selectable container itself, so fall back to it there.
+  function chatTextAt(message, x, y) {
+    const body = message.querySelector(".chat-quote-body") || message;
+    const caret = document.caretPositionFromPoint
+      ? document.caretPositionFromPoint(x, y)
+      : document.caretRangeFromPoint?.(x, y);
+    const node = caret?.offsetNode ?? caret?.startContainer;
+    if (!node || !body.contains(node)) return false;
+    const offset = caret.offset ?? caret.startOffset;
+    const nodes = node.nodeType === Node.TEXT_NODE ? [node] : [node.childNodes[offset - 1], node.childNodes[offset]];
+    const range = new Range();
+    const margin = 8;
+    return nodes.some((text) => {
+      if (text?.nodeType !== Node.TEXT_NODE) return false;
+      range.selectNodeContents(text);
+      return Array.from(range.getClientRects()).some((r) =>
+        x >= r.left - margin && x <= r.right + margin && y >= r.top - margin && y <= r.bottom + margin);
+    });
+  }
+
+  function activeView() {
+    const surface = activeSurface();
+    if (!surface) return false;
+    return !(surface.kind === "super" && shared.narrow() && app.classList.contains("has-file"));
+  }
+
+  // Render suspension only ever guarded the main chat's renderSuper; keep that
+  // scope exact. Other surfaces protect their DOM via the drawThread gate.
+  function holdingSelection() {
+    const surface = activeSurface();
+    if (!surface || surface.kind !== "super") return false;
+    if (shared.narrow() && app.classList.contains("has-file")) return false;
+    return touch != null || press || chatSelectionActive();
+  }
+
+  function holdRender(opts) {
+    if (opts === true || opts?.force || (opts?.scrollBottom && !opts.background)) {
+      skippedRender = undefined;
+      if (pending || holdingSelection()) abandonSelection();
+      return false;
+    }
+    if (!holdingSelection()) return false;
+    skippedRender = { ...skippedRender, ...opts };
+    return true;
+  }
+
+  function flushRender() {
+    if (!skippedRender || holdingSelection()) return;
+    const opts = skippedRender;
+    skippedRender = undefined;
+    if (shared.view === "collie") shared.renderSuper(opts);
+  }
+
+  function resetGesture() {
+    touch = null;
+    press = null;
+    clearTimeout(gestureTimer);
+  }
+
+  function expireGesture() {
+    resetGesture();
+    read();
+    flushRender();
+  }
+
+  function abandonSelection() {
+    resetGesture();
+    dismissClick = false;
+    // A hidden view keeps its DOM selection until it is removed explicitly;
+    // check every surface, not just the one currently visible.
+    const selection = getSelection();
+    if (selection && !selection.isCollapsed && selection.anchorNode) {
+      const anchor = selection.anchorNode;
+      if (SURFACES.some((item) => document.querySelector(item.threadSel)?.contains(anchor))) {
+        selection.removeAllRanges();
+      }
+    }
+    clear();
+    flushRender();
+  }
+
+  function showMode(mode) {
+    bar.hidden = !mode;
+    // clear() nulls pending first; lastSurface keeps the reset reachable so the
+    // dock/above/clearance classes never linger after a selection ends.
+    const surface = pending?.surface || lastSurface;
+    if (!surface) return;
+    const { form, thread } = surface;
+    form.classList.toggle("chat-quote-dock", mode === "dock");
+    form.classList.toggle("chat-quote-above", mode === "above");
+    thread.classList.toggle("chat-quote-clearance", mode === "dock");
+  }
+
+  function flushDeferredThreadDraw(thread) {
+    if (thread?._deferredThreadDraw) {
+      thread._deferredThreadDraw = false;
+      thread._redraw?.();
+    }
+  }
+
+  function clear() {
+    const thread = pending?.surface.thread;
+    pending = null;
+    showMode("");
+    flushDeferredThreadDraw(thread);
+    requestAnimationFrame(flushRender);
+  }
+
+  function position() {
+    if (!pending || press) return;
+    if (!pending.body.isConnected || !activeView()) {
+      clear();
+      return;
+    }
+    const surface = pending.surface;
+    const scroller = surface.scroller;
+    const r = pending.range.getBoundingClientRect();
+    const clip = scroller.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const gap = 8;
+    const visibleTop = Math.max(clip.top, viewport?.offsetTop || 0);
+    const visibleBottom = Math.min(clip.bottom, viewport ? viewport.height + viewport.offsetTop : innerHeight);
+    if (!r.height || r.bottom <= visibleTop || r.top >= visibleBottom) {
+      if (pending.mobileMode === "above") bar.hidden = true;
+      else showMode("");
+      return;
+    }
+    bar.style.height = "";
+    if (shared.narrow()) {
+      // Keep the native handles and menu clear around a bottom-edge selection.
+      // The other side of the reading area is the fallback when it has room.
+      const cbox = surface.form.querySelector(".cbox");
+      const cboxRect = cbox.getBoundingClientRect();
+      // Read-only and history sessions keep the composer hidden: its box has
+      // zero geometry, so dock/above would collapse the bar to the top-left.
+      const formHidden = cboxRect.width === 0 && cboxRect.height === 0;
+      if (!pending.mobileMode) {
+        const draftSpace = surface.form.classList.contains("chat-quote-above")
+          ? parseFloat(getComputedStyle(surface.form, "::before").height) : 0;
+        const low = r.bottom > visibleBottom + draftSpace - selectionGap && r.top - visibleTop >= selectionGap;
+        pending.mobileMode = (low || formHidden) ? "top" : cboxRect.height > 140 ? "above" : "dock";
+      }
+      const mode = pending.mobileMode;
+      showMode(mode);
+      bar.style.left = (mode === "top" ? clip.left + gap : cboxRect.left) + "px";
+      bar.style.width = (mode === "top" ? clip.width - 2 * gap : cboxRect.width) + "px";
+      if (mode === "top") bar.style.top = visibleTop + gap + "px";
+      else if (mode === "above") bar.style.top = clip.bottom + "px";
+      else {
+        bar.style.top = cboxRect.top + "px";
+        bar.style.height = cboxRect.height + "px";
+      }
+      return;
+    }
+    showMode("desktop");
+    bar.style.width = "";
+    const center = (r.left + r.right) / 2;
+    const minLeft = clip.left + gap;
+    const maxLeft = clip.right - bar.offsetWidth - gap;
+    const above = r.top - bar.offsetHeight - gap;
+    bar.style.left = Math.max(minLeft, Math.min(center - bar.offsetWidth / 2, maxLeft)) + "px";
+    bar.style.top = (above >= visibleTop ? above : Math.min(r.bottom + gap, visibleBottom - bar.offsetHeight - gap)) + "px";
+  }
+
+  function read(reposition = true) {
+    if (press) return;
+    const picked = selectionRange();
+    if (!picked || !activeView()) return clear();
+    const { selection, range, body, surface } = picked;
+    const text = selection.toString();
+    if (!text.trim() || [...body.querySelectorAll(excluded)].some((node) => range.intersectsNode(node))) return clear();
+    if (surface.kind === "super") {
+      const entry = shared.chatEntries().find((item) => item.id === body.closest(".msg")?.dataset.id);
+      if (!entry) return clear();
+      pending = {
+        surface, body, range: range.cloneRange(), mobileMode: "",
+        quote: { kind: "chat", entry: entry.id, who: entry.role === "user" ? (globalThis.CollieI18n?.t("chat.you") ?? "你") : "Collie", at: entry.at, text, note: "" },
+      };
+    } else {
+      pending = { surface, body, range: range.cloneRange(), mobileMode: "", quote: { text } };
+    }
+    // Rebuild the buttons only when the surface kind changes; rewriting innerHTML
+    // on every read would detach the button a pointer press is landing on.
+    if (lastSurface?.kind !== surface.kind) syncQuoteBarText(surface.kind);
+    lastSurface = surface;
+    if (reposition) position();
+  }
+
+  // External and managed surfaces carry only the message element; super is null.
+  function pressMsgEl() {
+    return pending && pending.surface.kind !== "super" ? pending.body.closest(".msg") : null;
+  }
+
+  async function apply(button, quote, msgEl) {
+    if (button.hasAttribute("data-copy-fragment")) {
+      getSelection().removeAllRanges();
+      clear();
+      const ok = await shared.copyText(quote.text);
+      shared.toast(ok ? (globalThis.CollieI18n?.t("chat.copiedSelection") ?? "已复制选中的文字") : (globalThis.CollieI18n?.t("chat.copyFailed") ?? "复制失败"), ok ? "" : "attn");
+      return;
+    }
+    if (button.hasAttribute("data-quote-to-collie")) {
+      getSelection().removeAllRanges();
+      clear();
+      shared.quoteSelectionToCollie?.(quote.text);
+      return;
+    }
+    if (msgEl) {
+      // Capture the reply closure before clear() flushes a deferred transcript
+      // redraw (which detaches the message), but only run it after clear() drops
+      // the mobile dock class so the composer is visible when it focuses input.
+      const info = shared.threadQuoteInfo?.(msgEl, quote.text) || null;
+      getSelection().removeAllRanges();
+      clear();
+      // Read-only external and history sessions cannot receive input: carry the
+      // selection into the Collie main composer instead.
+      if (info) info.apply();
+      else shared.quoteSelectionToCollie?.(quote.text);
+      return;
+    }
+    getSelection().removeAllRanges();
+    clear();
+    const form = document.querySelector("#super-composer");
+    const optDraft = form._optDraft?.();
+    if (optDraft) {
+      if (form.closest("[hidden]")) return;
+      quote.id = collieShareStorage.newID();
+      optDraft.quotes.push(quote);
+      form._refreshQuotes(optDraft);
+      form._revealQuote(quote.id);
+      if (!shared.narrow()) form.querySelector(`[data-id="${quote.id}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    const draft = form._selectDraft();
+    if (draft.loading) await draft.loading;
+    if (form._selectDraft() !== draft || form.closest("[hidden]")) return;
+    quote.id = collieShareStorage.newID();
+    draft.quotes.push(quote);
+    form._refreshQuotes(draft);
+    form._revealQuote(quote.id);
+    if (!shared.narrow()) form.querySelector(`[data-id="${quote.id}"]`)?.focus({ preventScroll: true });
+  }
+
+  function snapshotPress(event, button) {
+    return { id: event.pointerId, button, quote: pending.quote, msgEl: pressMsgEl() };
+  }
+
+  document.addEventListener("selectionchange", () => {
+    clearTimeout(timer);
+    timer = setTimeout(read, 90);
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed) {
+      for (const item of SURFACES) {
+        flushDeferredThreadDraw(document.querySelector(item.threadSel));
+      }
+    }
+    if (!chatSelectionActive()) requestAnimationFrame(flushRender);
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    resetGesture();
+    dismissClick = false;
+    const button = event.target.closest(".chat-quote-bar button");
+    if (button) {
+      // Snapshot before a tap can collapse the browser selection. Keep this
+      // button in place for the full press, including a long hold.
+      if (selectionRange()) read(false);
+      if (pending && !bar.hidden) {
+        press = snapshotPress(event, button);
+        gestureTimer = setTimeout(expireGesture, pointerTimeout);
+        event.preventDefault();
+        return;
+      }
+    }
+    const surface = surfaceOf(event.target);
+    if (surface) {
+      if (!event.target.closest(excluded)) {
+        const selection = getSelection();
+        dismissClick = !!(selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(surface.thread));
+      }
+      if (event.pointerType === "touch") {
+        touch = event.pointerId;
+        gestureTimer = setTimeout(expireGesture, pointerTimeout);
+      }
+    }
+    requestAnimationFrame(flushRender);
+  }, true);
+  document.addEventListener("pointerup", (event) => {
+    if (press?.id === event.pointerId) {
+      const { button, quote, msgEl } = press;
+      resetGesture();
+      if (button.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+        event.preventDefault();
+        // Arm the swallow only for touch: mouse/pen compatibility clicks keep
+        // the bar mounted at the same point, while a touch tap that navigates
+        // leaves the next click targeting a different view.
+        if (event.pointerType === "touch") {
+          ghostClick = { x: event.clientX, y: event.clientY, until: performance.now() + GHOST_CLICK_MS };
+        }
+        void apply(button, quote, msgEl);
+      } else expireGesture();
+    }
+    if (touch === event.pointerId) {
+      resetGesture();
+      requestAnimationFrame(flushRender);
+    }
+  }, true);
+  // Document capture reaches this before the target control's own handlers.
+  // The window capture guard above it either returns early when the target
+  // sits outside a thread, or stops propagation itself; either way a
+  // post-navigation click at the release point cannot trigger a navigation.
+  document.addEventListener("click", (event) => {
+    if (!ghostClick) return;
+    const armed = ghostClick;
+    ghostClick = null;
+    const samePoint = Math.abs(event.clientX - armed.x) <= GHOST_CLICK_SLOP
+      && Math.abs(event.clientY - armed.y) <= GHOST_CLICK_SLOP;
+    if (performance.now() <= armed.until && samePoint) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  document.addEventListener("pointercancel", (event) => {
+    if (press?.id === event.pointerId) expireGesture();
+    if (touch === event.pointerId) {
+      resetGesture();
+      setTimeout(flushRender, 120);
+    }
+  }, true);
+  // Capture above the document listeners for links and show-time.
+  window.addEventListener("click", (event) => {
+    const surface = surfaceOf(event.target);
+    if (!surface || event.target.closest(excluded)) return;
+    const picked = selectionRange();
+    if (!dismissClick && !(picked && event.target.closest(`${picked.surface.selectable} a`))) return;
+    dismissClick = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+  bar.addEventListener("contextmenu", (event) => event.preventDefault());
+  bar.addEventListener("click", (event) => {
+    // Native pointer activation is handled once on release. Keyboard and
+    // assistive activation still use the button's synthesized click.
+    const button = event.target.closest("button");
+    if (event.detail === 0 && !event.pointerType && button && pending) {
+      void apply(button, pending.quote, pressMsgEl());
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !pending) return;
+    getSelection().removeAllRanges();
+    clear();
+  });
+  for (const item of SURFACES) {
+    const thread = document.querySelector(item.threadSel);
+    if (!thread) continue;
+    shared.scroller(thread).addEventListener("scroll", position, { passive: true });
+    new MutationObserver(position).observe(thread, { childList: true });
+    const cbox = document.querySelector(item.formSel)?.querySelector(".cbox");
+    if (cbox) new ResizeObserver(position).observe(cbox);
+  }
+  window.visualViewport?.addEventListener("resize", () => requestAnimationFrame(position));
+  window.visualViewport?.addEventListener("scroll", position);
+  new MutationObserver(position).observe(app, { attributeFilter: ["class"] });
+
+  addEventListener("blur", abandonSelection);
+  addEventListener("hashchange", abandonSelection);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) abandonSelection();
+  });
+
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-chat-source]");
+    if (!link) return;
+    event.preventDefault();
+    shared.jumpToEntry(link.dataset.chatSource).catch((error) => shared.toast(error.message, "attn"));
+  });
+});

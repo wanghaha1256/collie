@@ -17,24 +17,37 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lihuanyu0w0/collie/web"
+	"github.com/TaoSama/collie/web"
 )
 
 // version is what `collie version` prints; the main package passes it in.
-var version = "dev"
+var (
+	version     = "dev"
+	licenseText string
+)
+
+// SetLicense stores the embedded LICENSE text printed by `collie license`.
+func SetLicense(text string) { licenseText = text }
 
 // Main runs the collie command with os.Args.
 func Main(v string) {
 	version = v
+	reapInherited()
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-v":
 			fmt.Println("collie", version)
 			return
+		case "license", "--license":
+			fmt.Print(licenseText)
+			return
 		}
 		if os.Args[1] == "node" {
 			runNode(os.Args[2:])
 			return
+		}
+		if run := builtinExts[strings.TrimPrefix(os.Args[1], "ext-")]; run != nil && strings.HasPrefix(os.Args[1], "ext-") {
+			os.Exit(run(os.Args[2:]))
 		}
 		if _, ok := cliCommands[os.Args[1]]; ok {
 			runCLI(os.Args[1], os.Args[2:])
@@ -47,18 +60,33 @@ func Main(v string) {
 	serve()
 }
 
+const serveUsageHeader = "usage: collie [serve] [flags]          run the hub\n" +
+	"       collie node --hub <addr> --code <c>   join this computer to a hub\n" +
+	"       collie pair [--computer]              new pairing code\n" +
+	"       collie version|license                print version or MIT license\n" +
+	"       collie search [--scope all|chat|worker|topic|memory|file] [--limit 10] [--thread ID] [--json] <query>  search history & memory\n" +
+	"       collie reply|say|spawn|send|report|subscribe|stop|show|list|search|task|timer|thread|hook|wb|worktree|command-family|ledger|help …\n" +
+	"       collie command-family ls|rm <lark-cli:<family>>  list/revoke granted lark-cli command families\n\n"
+
 func serve() {
 	home, _ := os.UserHomeDir()
 	dir := collieDir()
 	addr := flag.String("addr", envOr("COLLIE_ADDR", "0.0.0.0:7788"), "listen address")
-	sock := flag.String("socket", envOr("HERDR_SOCKET_PATH", filepath.Join(home, ".config/herdr/herdr.sock")), "herdr API socket")
+	sock := flag.String("socket", envOr("HERDR_SOCKET_PATH", defaultHerdrSocket(home)), "herdr API socket")
 	token := flag.String("token", os.Getenv("COLLIE_TOKEN"), "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
+	wbDomain := flag.String("wb-domain", os.Getenv("COLLIE_WB_DOMAIN"), "workbench modules kept by the hub open at <proxy host>.<this domain>, e.g. wb.example.com (same site as Collie; default: off)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]          run the hub\n       collie node --hub <addr> --code <c>   join this computer to a hub\n       collie pair [--computer]              new pairing code\n       collie reply|say|spawn|send|report|subscribe|stop|show|list|timer|hook …\n\n")
+		fmt.Fprint(os.Stderr, serveUsageHeader)
+		fmt.Fprintf(os.Stderr, "collie say <<'EOF'\nYour message\nEOF\n\n%s\n\n", cliTextUsage)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "collie: unknown command %q\n", flag.Arg(0))
+		flag.Usage()
+		os.Exit(2)
+	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Fatal(err)
@@ -72,6 +100,8 @@ func serve() {
 	host, _ := os.Hostname()
 	host = strings.TrimSuffix(host, ".local")
 	srv := &Server{herdr: newHerdr(*sock, host, home), token: *token, home: home, web: web.FS}
+	defer srv.previews.close()
+	srv.herdr.logged = srv.promptLogged
 	if *publicURL != "" {
 		srv.publicURLs = strings.Split(*publicURL, ",")
 	}
@@ -79,9 +109,13 @@ func serve() {
 	if err != nil {
 		log.Fatalf("open %s: %v", dir, err)
 	}
-	srv.sup = sup
+	srv.setSuper(sup)
+	srv.ext = newExtHost(srv, sup, dir)
+	sup.wb.ext = srv.ext
+	sup.wb.refreshIndex()
 	srv.auths = newAuth(sup.db, *token)
-	srv.herdr.onChange = sup.changed
+	srv.auths.onRevoke = srv.revokeDevice
+	srv.wbDomain, srv.wbGate = strings.ToLower(strings.Trim(*wbDomain, ". ")), newWBGate()
 	loadAgentNames(sup.db, srv.herdr)
 	loadAgentRuns(sup.db, srv.herdr)
 
@@ -97,8 +131,25 @@ func serve() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go maintainCodexCache(ctx)
 	go sup.Run(ctx)
+	go srv.ext.Run(ctx)
 	go srv.watchEndings(ctx)
+	go srv.watchAutoArchive(ctx)
+	srv.sysmon = startSysmon(ctx, home)
+	srv.sysmon.enableMemSnapshots(dir, "hub")
+	if mh, err := startMetricsHub(ctx, srv, dir); err != nil {
+		log.Printf("metrics: open %s: %v", filepath.Join(dir, metricsDBFilename), err)
+	} else {
+		srv.metrics = mh
+		defer mh.Close()
+	}
+	if uh, err := startUsageHub(ctx, srv, dir); err != nil {
+		log.Printf("usage: open %s: %v", filepath.Join(dir, usageDBFilename), err)
+	} else {
+		srv.usage = uh
+		defer uh.Close()
+	}
 
 	hs := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -109,10 +160,31 @@ func serve() {
 		hs.Shutdown(sc)
 	}()
 	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
+		srv.previews.close()
 		log.Fatal(err)
 	}
-	sup.flush()
+	sup.FlushForShutdown()
 	os.Remove(filepath.Join(dir, "addr"))
+}
+
+func (s *Server) setSuper(sup *Super) {
+	s.sup = sup
+	if sup != nil {
+		s.seen.attachDB(sup.db)
+		if sup.apns != nil {
+			sup.apns.authCheck = s.deviceActive
+		}
+	}
+	s.herdr.onChange = func() {
+		sup.noteRecoveryTopologyChange()
+	}
+}
+
+func (s *Server) deviceActive(id, hash string) bool {
+	if s == nil || s.auths == nil || id == "" {
+		return true
+	}
+	return s.auths.hasDevice(id, hash)
 }
 
 func envOr(k, def string) string {

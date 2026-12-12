@@ -2,24 +2,32 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // The same binary doubles as the tool surface for router and worker sessions:
-// `collie reply|spawn|send|report|show|list|timer|…` talk to the local server.
+// `collie reply|spawn|send|report|show|list|search|task|timer|…` talk to the local server.
 
 var cliCommands = map[string]func([]string) error{
 	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "report": cliReport,
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
-	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair,
+	"search": cliSearch, "ledger": cliLedger, "help": cliHelp,
+	"task": cliTask, "timer": cliTimer, "watch": cliWatch, "thread": cliThread, "say": cliSay, "hook": cliHook, "pair": cliPair, "wb": cliWB,
+	"kb":       cliKB,
+	"worktree": cliWorktree, "command-family": cliCommandFamily,
 }
 
 func collieDir() string {
@@ -38,24 +46,77 @@ func runCLI(cmd string, args []string) {
 }
 
 func cliCall(method, path string, body any) ([]byte, error) {
-	base, tok, err := cliTarget()
-	if err != nil {
-		return nil, err
-	}
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, base+path, rd)
+	return cliDo(method, path, rd, -1, "application/json", 30*time.Second)
+}
+
+// cliCallTimeout is cliCall with an explicit deadline. A graceful stop can
+// spend its full drain window server-side, so its client timeout must exceed
+// that window instead of cutting it off at the generic 30s CLI deadline.
+func cliCallTimeout(method, path string, body any, wait time.Duration) ([]byte, error) {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	return cliDo(method, path, rd, -1, "application/json", wait)
+}
+
+func cliPostResult(path string, body any) error {
+	b, err := cliCall(http.MethodPost, path, body)
+	if err == nil {
+		printResult(b)
+	}
+	return err
+}
+
+// cliDo makes one request to the hub; size is the body's length (-1 unknown).
+func cliDo(method, path string, rd io.Reader, size int64, contentType string, wait time.Duration) ([]byte, error) {
+	var base, tok string
+	var err error
+	leaderToken, scoped := os.LookupEnv(leaderCapabilityEnv)
+	if scoped {
+		base, path, err = leaderCLIAddress(path, leaderToken)
+		tok, method = leaderToken, http.MethodPost
+	} else {
+		base, tok, err = cliTarget()
+	}
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, path, rd)
+	if err != nil {
+		return nil, err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if scoped {
+		req.Header.Set("X-Collie-Leader-Pane", os.Getenv("HERDR_PANE_ID"))
+		if rd == nil {
+			req.Body = io.NopCloser(strings.NewReader("{}"))
+			req.ContentLength = 2
+		}
+	} else if pane := strings.TrimSpace(os.Getenv("HERDR_PANE_ID")); pane != "" {
+		req.Header.Set(watchPaneHeader, pane)
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := cliConnect(req, base, localNodeProxy(base))
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode >= 300 {
 		var e struct{ Error string }
 		if json.Unmarshal(out, &e) == nil && e.Error != "" {
@@ -66,11 +127,54 @@ func cliCall(method, path string, body any) ([]byte, error) {
 	return out, nil
 }
 
-// cliTarget finds the hub: on a computer joined with `collie node`, its hub
-// (with this computer's token); otherwise the hub running on this machine.
+// cliConnect retries only before the transport has acquired a connection.
+func cliConnect(req *http.Request, hub, local string) (*http.Response, error) {
+	client := &http.Client{}
+	attempt := func(base string) (*http.Response, bool, error) {
+		var connecting, connected atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) { connecting.Store(true) },
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		}
+		r := req.Clone(httptrace.WithClientTrace(req.Context(), trace))
+		u, err := url.Parse(base + req.URL.RequestURI())
+		if err != nil {
+			return nil, false, err
+		}
+		r.URL, r.Host = u, u.Host
+		if req.Body != nil && req.Body != http.NoBody {
+			// The caller owns the reader. A failed dial can close the
+			// request body, but cannot consume any of its bytes.
+			r.Body = io.NopCloser(req.Body)
+		}
+		resp, err := client.Do(r)
+		return resp, err != nil && connecting.Load() && !connected.Load() && req.Context().Err() == nil, err
+	}
+	if local != "" {
+		if resp, retry, err := attempt(local); !retry {
+			return resp, err
+		}
+	}
+	resp, retry, err := attempt(hub)
+	if !retry {
+		return resp, err
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-timer.C:
+		resp, _, err := attempt(hub)
+		return resp, err
+	}
+}
+
+// cliTarget finds the paired hub, or the hub on this machine.
 func cliTarget() (base, token string, err error) {
 	if c, ok := loadNodeConfig(); ok {
-		return strings.TrimRight(c.Hub, "/"), c.Token, nil
+		hub := strings.TrimRight(c.Hub, "/")
+		return hub, c.Token, nil
 	}
 	dir := collieDir()
 	tok, err := os.ReadFile(filepath.Join(dir, "token"))
@@ -93,7 +197,9 @@ func cliTarget() (base, token string, err error) {
 func cliPair(args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ExitOnError)
 	computer := fs.Bool("computer", false, "pair another computer instead of a phone")
-	fs.Parse(args)
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
 	kind := "browser"
 	if *computer {
 		kind = "machine"
@@ -124,22 +230,6 @@ func cliPair(args []string) error {
 	return nil
 }
 
-// textArg joins positional args; "-" (or nothing, with piped stdin) reads stdin.
-func textArg(fs *flag.FlagSet) (string, error) {
-	t := strings.Join(fs.Args(), " ")
-	if t == "-" || (t == "" && !isTerminal(os.Stdin)) {
-		b, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return "", err
-		}
-		t = string(b)
-	}
-	if strings.TrimSpace(t) == "" {
-		return "", fmt.Errorf("text is required")
-	}
-	return t, nil
-}
-
 func isTerminal(f *os.File) bool {
 	fi, err := f.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
@@ -168,29 +258,112 @@ func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
 	thread := fs.String("thread", mainThread, "thread to reply in")
 	re := fs.String("re", "", "the event (#t123) this answers, shown to the human as a quote")
+	inbox := fs.String("inbox", "", "attach an inbox link to a main chat reply")
+	draft := fs.String("draft", "", "prefill the linked inbox composer with this draft (requires --inbox)")
 	var opts flagList
 	fs.Var(&opts, "opt", "quick-reply choice button for the human (repeatable)")
+	var autoPickValues flagList
+	fs.Var(&autoPickValues, "auto-pick", "1-based recommended option eligible for Hub auto-pick (requires --auto-pick-rollback)")
+	autoPickRollback := fs.String("auto-pick-rollback", "", "scope and compensation instruction for an automatic choice")
 	check := fs.Bool("check", false, "mark as needing the human's review or action (without --opt)")
-	if err := fs.Parse(args); err != nil {
+	to := fs.String("to", "", "send to an extension's own chat with the human (e.g. wechat), only when they asked for it")
+	progress := fs.Bool("progress", false, "a short note while still working, in an extension conversation (no footer)")
+	var files flagList
+	fs.Var(&files, "file", "attach a file (repeatable); in chat use /absolute/path or machine:/absolute/path")
+	topic := fs.String("topic", "", "file the reply under this topic")
+	wakeTimeout := fs.String("wake-timeout", "", "register a one-shot early-wake timer on this extension thread (e.g. 2h, in 2h, at 2026-12-09 12:00)")
+	var wakeFrom flagList
+	fs.Var(&wakeFrom, "wake-from", "sender id or name for --wake-timeout (repeatable)")
+	var wakeKeywords flagList
+	fs.Var(&wakeKeywords, "wake-keyword", "keyword filter for --wake-timeout (repeatable)")
+	wakeRegex := fs.String("wake-regex", "", "regex filter for --wake-timeout")
+	wakeNote := fs.String("wake-note", "", "follow-up note when woken early or on timeout")
+	wakeTo := fs.String("wake-to", "", "worker to wake for --wake-timeout (default: router)")
+	force := cliTextFlags(fs, "reply")
+	if err := parseArgs(fs, args); err != nil {
 		return nil, err
 	}
-	t := strings.Join(fs.Args(), " ")
-	if t == "-" || (t == "" && !tty && in != nil) {
-		b, err := io.ReadAll(in)
-		if err != nil {
-			return nil, err
-		}
-		t = string(b)
-	}
-	if strings.TrimSpace(t) == "" {
-		return nil, fmt.Errorf("text is required")
+	t, err := textArg(fs.Args(), in, tty, !*force)
+	if err != nil && !(err == errTextRequired && larkImageReply(*thread, *to, len(files))) {
+		return nil, err
 	}
 	body := map[string]any{"text": t, "thread": *thread, "re": *re}
+	if *inbox != "" || *draft != "" {
+		if err := validateInboxReminder(*inbox, *draft, *thread, *to, *progress, len(files)); err != nil {
+			return nil, err
+		}
+		body["inbox"], body["draft"] = *inbox, *draft
+	}
 	if len(opts) > 0 {
 		body["options"] = []string(opts)
 	}
+	if len(autoPickValues) > 1 {
+		return nil, fmt.Errorf("--auto-pick may be given only once")
+	}
+	if len(autoPickValues) == 1 {
+		n, err := strconv.Atoi(autoPickValues[0])
+		if err != nil {
+			return nil, fmt.Errorf("--auto-pick must be a 1-based option index: %w", err)
+		}
+		body["auto_pick"] = n
+	}
+	rollbackSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "auto-pick-rollback" {
+			rollbackSet = true
+		}
+	})
+	if rollbackSet {
+		body["auto_pick_rollback"] = strings.TrimSpace(*autoPickRollback)
+	}
 	if *check {
 		body["check"] = true
+	}
+	if *to != "" {
+		body["to"] = *to
+	}
+	if *progress {
+		body["progress"] = true
+	}
+	if *topic != "" {
+		body["topic"] = *topic
+	}
+	if strings.TrimSpace(*wakeTimeout) != "" {
+		body["wake_timeout"] = strings.TrimSpace(*wakeTimeout)
+	}
+	if len(wakeFrom) > 0 {
+		body["wake_from"] = []string(wakeFrom)
+	}
+	if len(wakeKeywords) > 0 {
+		body["wake_keywords"] = []string(wakeKeywords)
+	}
+	if strings.TrimSpace(*wakeRegex) != "" {
+		body["wake_regex"] = strings.TrimSpace(*wakeRegex)
+	}
+	if strings.TrimSpace(*wakeNote) != "" {
+		body["wake_note"] = strings.TrimSpace(*wakeNote)
+	}
+	if strings.TrimSpace(*wakeTo) != "" {
+		body["wake_target"] = strings.TrimSpace(*wakeTo)
+	}
+	if len(files) > 0 {
+		if strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(*re), "#"), wbAskReplyPrefix) {
+			return nil, fmt.Errorf("工作台私有问答不支持 --file")
+		}
+		if *to == "" && isReplyFileThread(*thread) {
+			for _, file := range files {
+				if _, _, err := splitReplyFile(file); err != nil {
+					return nil, err
+				}
+			}
+			body["file_paths"] = []string(files)
+			return body, nil
+		}
+		blobs, err := readReplyFiles(files)
+		if err != nil {
+			return nil, err
+		}
+		body["files"] = blobs
 	}
 	return body, nil
 }
@@ -203,140 +376,55 @@ func cliReply(args []string) error {
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/reply", body)
-	if err == nil {
-		printResult(b)
+	if body["to"] == nil && isReplyFileThread(body["thread"].(string)) {
+		// A reply remains deliverable if its original working directory was removed.
+		if cwd, err := os.Getwd(); err == nil {
+			body["cwd"] = cwd
+		}
 	}
-	return err
+	if files, ok := body["files"].([]map[string]string); ok {
+		if err := uploadReplyFiles(files); err != nil {
+			return err
+		}
+	}
+	return cliPostResult("/api/super/reply", body)
 }
 
 func cliSay(args []string) error {
 	fs := flag.NewFlagSet("say", flag.ExitOnError)
-	fs.Parse(args)
-	t, err := textArg(fs)
+	clientID := fs.String("client-id", "", "deduplicate retries with this message ID")
+	force := cliTextFlags(fs, "say")
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	t, err := textArg(fs.Args(), os.Stdin, isTerminal(os.Stdin), !*force)
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/say", map[string]any{"text": t})
-	if err == nil {
-		printResult(b)
-	}
-	return err
-}
-
-func cliSpawn(args []string) error {
-	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
-	kind := fs.String("kind", "", "claude | codex | antigravity (default from settings)")
-	cwd := fs.String("cwd", "", "working directory (default from settings)")
-	thread := fs.String("thread", mainThread, "thread this work belongs to")
-	name := fs.String("name", "", "worker name (default kind-N)")
-	machine := fs.String("machine", "", "which computer (see `collie list`; default from settings)")
-	model := fs.String("model", "", "model to launch with (default from settings for the default kind)")
-	effort := fs.String("effort", "", "thinking effort: low | medium | high | xhigh | max ...")
-	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
-	resume := fs.String("resume", "", "a stopped worker to carry on from: its computer, directory and conversation")
-	fs.Parse(args)
-	t, err := textArg(fs)
-	if err != nil {
-		return err
-	}
-	body := map[string]any{"kind": *kind, "cwd": *cwd, "name": *name, "task": t, "by": by(), "model": *model, "effort": *effort, "resume": *resume}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "subscribe" {
-			body["subscribe"] = *sub
-		}
-		if f.Name == "machine" {
-			body["machine"] = *machine
-		}
-		if f.Name == "thread" {
-			body["thread"] = *thread
-		}
-	})
-	b, err := cliCall("POST", "/api/super/spawn", body)
-	if err == nil {
-		printResult(b)
-	}
-	return err
-}
-
-func by() string {
-	if os.Getenv("HERDR_PANE_ID") != "" {
-		return routerName
-	}
-	return "cli"
-}
-
-func cliSend(args []string) error {
-	fs := flag.NewFlagSet("send", flag.ExitOnError)
-	thread := fs.String("thread", "", "thread (default: the worker's)")
-	fs.Parse(args)
-	if fs.NArg() < 2 {
-		return fmt.Errorf("usage: collie send <worker> <text>")
-	}
-	to := fs.Arg(0)
-	b, err := cliCall("POST", "/api/super/send", map[string]any{"to": to, "text": strings.Join(fs.Args()[1:], " "), "thread": *thread})
-	if err == nil {
-		printResult(b)
-	}
-	return err
-}
-
-func cliReport(args []string) error {
-	fs := flag.NewFlagSet("report", flag.ExitOnError)
-	worker := fs.String("worker", "", "worker name (default: detected from the herdr pane)")
-	fs.Parse(args)
-	t, err := textArg(fs)
-	if err != nil {
-		return err
-	}
-	b, err := cliCall("POST", "/api/super/report", map[string]any{"worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t})
-	if err == nil {
-		printResult(b)
-	}
-	return err
-}
-
-func cliSubscribe(args []string) error {
-	fs := flag.NewFlagSet("subscribe", flag.ExitOnError)
-	off := fs.Bool("off", false, "unsubscribe")
-	fs.Parse(args)
-	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: collie subscribe [--off] <worker> <thread>")
-	}
-	b, err := cliCall("POST", "/api/super/subscribe", map[string]any{"worker": fs.Arg(0), "thread": fs.Arg(1), "off": *off})
-	if err == nil {
-		printResult(b)
-	}
-	return err
-}
-
-func cliStop(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: collie stop <worker>")
-	}
-	b, err := cliCall("POST", "/api/super/stop", map[string]any{"worker": args[0]})
-	if err == nil {
-		printResult(b)
-	}
-	return err
+	return cliPostResult("/api/super/say", map[string]any{"text": t, "client_id": *clientID})
 }
 
 func cliAnswer(args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: collie answer <worker> <choice number | label words | esc>")
 	}
-	b, err := cliCall("POST", "/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " ")})
-	if err == nil {
-		printResult(b)
-	}
-	return err
+	return cliPostResult("/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " ")})
 }
 
 func cliShow(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: collie show <trigger-id | thread | worker>")
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	before := fs.String("before", "", "for a thread: list the triggers older than this id (e.g. t3985)")
+	if err := parseArgs(fs, args); err != nil {
+		return err
 	}
-	b, err := cliCall("GET", "/api/super/show/"+args[0], nil)
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: collie show <trigger-id | thread | worker> [--before ID]")
+	}
+	path := "/api/super/show/" + url.PathEscape(fs.Arg(0))
+	if *before != "" {
+		path += "?before=" + url.QueryEscape(*before)
+	}
+	b, err := cliCall("GET", path, nil)
 	if err == nil {
 		os.Stdout.Write(b)
 	}
@@ -368,31 +456,74 @@ func cliTimer(args []string) error {
 			if t.Enabled {
 				state = "next " + t.NextRun.Format("01-02 15:04")
 			}
-			fmt.Printf("%-5s %-18s %-18s → %s  %s\n", t.ID, t.Spec, state, orStr(t.Target, "router"), clip(t.Text, 70))
+			extra := ""
+			if t.WakeOn != nil {
+				extra = " [wake-on " + t.WakeOn.summary() + "]"
+			} else if t.LinkedWatchID != "" {
+				extra = " [watch:" + t.LinkedWatchID + "]"
+			}
+			fmt.Printf("%-5s %-18s %-18s → %s%s  %s\n", t.ID, t.Spec, state, orStr(t.Target, "router"), extra, clip(t.Text, 70))
 		}
 		return nil
 	case "rm", "delete":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: collie timer rm <id>")
 		}
-		b, err := cliCall("POST", "/api/super/timers/"+args[1]+"/delete", nil)
-		if err == nil {
-			printResult(b)
-		}
-		return err
+		return cliPostResult("/api/super/timers/"+args[1]+"/delete", nil)
 	case "add":
 		fs := flag.NewFlagSet("timer add", flag.ExitOnError)
 		thread := fs.String("thread", mainThread, "thread the timer fires into")
 		to := fs.String("to", "", "worker to wake (default: router)")
-		fs.Parse(args[1:])
-		if fs.NArg() < 2 {
-			return fmt.Errorf(`usage: collie timer add [--thread T] [--to worker] "<every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | in 30m | at 2026-11-18 09:00>" <text>`)
+		topic := fs.String("topic", "", "topic kept active until a one-shot timer fires")
+		wakeOn := fs.String("wake-on", "", "wake early on matching external reply (ext:<ext>:<chat>[#<topic>], <ext>:<chat>, or channel)")
+		var wakeChats flagList
+		fs.Var(&wakeChats, "wake-chat", "chat id/conv id for --wake-on (repeatable)")
+		wakeTopic := fs.String("wake-topic", "", "group topic for --wake-on")
+		wakeScope := fs.String("wake-scope", "", "scope for --wake-on (all | dm | group | doc)")
+		var wakeFrom flagList
+		fs.Var(&wakeFrom, "wake-from", "sender id or name for --wake-on (repeatable)")
+		var wakeKeywords flagList
+		fs.Var(&wakeKeywords, "wake-keyword", "keyword for --wake-on (repeatable)")
+		wakeRegex := fs.String("wake-regex", "", "regex pattern for --wake-on")
+		wakeAtMe := fs.Bool("wake-at-me", false, "require @-mention for --wake-on")
+		force := cliTextFlags(fs, "timer add SCHEDULE")
+		if err := parseArgs(fs, args[1:]); err != nil {
+			return err
 		}
-		b, err := cliCall("POST", "/api/super/timers", map[string]any{"spec": fs.Arg(0), "text": strings.Join(fs.Args()[1:], " "), "thread": *thread, "target": *to, "owner": by()})
-		if err == nil {
-			printResult(b)
+		if fs.NArg() == 0 {
+			return fmt.Errorf(`usage: collie timer add [--thread T] [--to worker] [--topic TITLE] [--wake-on TARGET] "<every 2h | daily 09:00[,18:00] | weekdays 09:00[,18:00] | weekly mon,thu 09:00[,18:00] | in 30m | at 2026-11-18 09:00>" [<text> | -] (separate multiple HH:MM times with commas, no spaces)`)
 		}
-		return err
+		t, err := textArg(fs.Args()[1:], os.Stdin, isTerminal(os.Stdin), !*force)
+		if err != nil {
+			return err
+		}
+		body := map[string]any{"spec": fs.Arg(0), "text": t, "thread": *thread, "target": *to, "owner": by()}
+		if tp := cleanTopic(*topic); tp != "" {
+			body["topic"] = tp
+		}
+		hasWake := strings.TrimSpace(*wakeOn) != "" || len(wakeChats) > 0 || strings.TrimSpace(*wakeTopic) != "" ||
+			strings.TrimSpace(*wakeScope) != "" || len(wakeFrom) > 0 || len(wakeKeywords) > 0 ||
+			strings.TrimSpace(*wakeRegex) != "" || *wakeAtMe
+		if hasWake {
+			wf := WatchFilter{
+				Scope:    strings.TrimSpace(*wakeScope),
+				Chats:    []string(wakeChats),
+				Topic:    strings.TrimSpace(*wakeTopic),
+				Senders:  []string(wakeFrom),
+				AtMe:     *wakeAtMe,
+				Keywords: []string(wakeKeywords),
+				Regex:    strings.TrimSpace(*wakeRegex),
+			}
+			if err := applyWatchTarget(&wf, *wakeOn); err != nil {
+				return err
+			}
+			norm, _, err := normalizeWatchFilter(wf)
+			if err != nil {
+				return err
+			}
+			body["wake_on"] = norm
+		}
+		return cliPostResult("/api/super/timers", body)
 	}
 	return fmt.Errorf("unknown timer command %q", args[0])
 }
@@ -401,15 +532,18 @@ func cliHook(args []string) error {
 	fs := flag.NewFlagSet("hook", flag.ExitOnError)
 	thread := fs.String("thread", "", "thread id")
 	from := fs.String("from", "", "sender")
-	fs.Parse(args)
-	if fs.NArg() < 2 {
-		return fmt.Errorf("usage: collie hook <source> <text>")
+	force := cliTextFlags(fs, "hook SOURCE")
+	if err := parseArgs(fs, args); err != nil {
+		return err
 	}
-	b, err := cliCall("POST", "/hooks/"+fs.Arg(0), map[string]any{"thread": *thread, "from": *from, "text": strings.Join(fs.Args()[1:], " ")})
-	if err == nil {
-		printResult(b)
+	if fs.NArg() == 0 {
+		return fmt.Errorf("usage: collie hook <source> [<text> | -]")
 	}
-	return err
+	t, err := textArg(fs.Args()[1:], os.Stdin, isTerminal(os.Stdin), !*force)
+	if err != nil {
+		return err
+	}
+	return cliPostResult("/hooks/"+fs.Arg(0), map[string]any{"thread": *thread, "from": *from, "text": t})
 }
 
 func orStr(a, b string) string {
@@ -418,143 +552,3 @@ func orStr(a, b string) string {
 	}
 	return a
 }
-
-// routerDoc is written to the router's working directory as ROUTER.md (and
-// CLAUDE.md / AGENTS.md / GEMINI.md so every agent CLI loads it).
-const routerDoc = `# You are Collie — the router of a super-agent
-
-You are the single, always-on point of contact between one human and a team of
-coding agents ("workers") running in herdr terminals. The human talks only to you;
-you keep the big picture and hand the work to workers.
-
-## Each turn
-1. Read the **[collie] event** batch: the human's chat (thread chat:main), webhooks
-   (GitHub, Feishu…), timers and workers. Events that arrive while you work are
-   batched; handle all of them in one turn.
-2. For each event decide: answer, dispatch, follow up, or let it pass silently.
-3. Hand real work to workers: coding, investigations, builds. Let each worker own its
-   task end to end — investigate, verify, and finish — while you stay light on routing
-   and judgment; look at a file yourself when it helps you route.
-4. Talk to the human through ` + "`{{BIN}} reply`" + `, as described next.
-
-## Talking to the human
-- Usually ≤{{WORDS}} characters (a Chinese character or an English word counts as one),
-  in the human's language, starting with the substance: direct questions, short
-  conclusions, one topic per reply. Go longer when they ask for detail or need a list,
-  and lead with the conclusion. Silence is fine when nothing needs them.
-- To the human you are just Collie, a colleague who runs a team. Tell what happened in
-  everyday words ("我派了一个 claude 去…", "file-counter 做完了") and call agents by their
-  names, so the human can open them; the words of this file (router, worker, trigger,
-  event) stay between you and the hub.
-- When a worker found something, put the findings themselves in the reply (the numbers,
-  the answer) and add the full path of any file with the details: the human can tap a
-  path to open it.
-- When a reply answers something other than the human's latest message (an earlier
-  question, a worker's result, a timer), pass the event it answers:
-  ` + "`{{BIN}} reply --re t123 \"…\"`" + `. The human sees one quoted line of it. When unsure, pass
-  it: the page hides the quote when it is plain from what is right above.
-- Messages may end with "附件：" and file paths, uploaded to the machine the human
-  picked (or the default worker machine). Hand the paths to the agent doing the work;
-  agents read images and files by path.
-
-## Memory
-Your memory lives in memory/ (this directory). It is all you keep between sessions:
-Collie starts you in a fresh session when your context fills up, and each session
-begins by reading the up-front files.
-
-{{LAYOUT}}
-
-Update it as you go: a new standing instruction goes into instructions.md right away
-(except recurring schedules agreed in chat — create a timer + a notes/ workflow directly,
-never put them into instructions.md); delegated work gets a task file when you spawn it
-and moves to tasks/done/ when it ends. Keep the up-front files you write (instructions.md,
-notes/index.md, open tasks; messages.md is maintained separately by the hub) under
-~{{BUDGET}} KB together. At night a separate session "dreams": it reviews your past
-sessions and tidies memory/. Its journal is in dreams/.
-
-## Tools (run in your shell)
-- ` + "`{{BIN}} reply [--re ID] [--opt \"choice\"]... [--check] \"text\"`" + ` — message the human (add --thread X for another thread).
-  When asking the human to confirm or choose between options — or whenever you proactively
-  propose an actionable suggestion or next step (distilling a skill, creating/adjusting a
-  timer, fixing a nearby issue, follow-up improvements) — attach 2–4 short ` + "`--opt`" + ` buttons
-  (recommended choice first) so they can reply in one tap.
-  When a reply has no ` + "`--opt`" + ` buttons yet still needs the human to handle, review or answer
-  (a todo for them, an open question, a report or issue awaiting sign-off), add ` + "`--check`" + `
-  so it stays in their pending reminder; leave ` + "`--check`" + ` off for plain updates or closed items.
-- ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--thread T] [--name N] \"task brief\"`" + `
-  starts a worker in the background and returns at once. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
-  ` + "`{{BIN}} list`" + ` shows the connected computers. Use --machine when the human names a
-  computer or the code lives there (cwd is then a path on that computer; "~" is its home).
-  The brief is complete and self-contained: goal, context, constraints, what "done" means
-  and what to hand back. How to get there, and where to keep working files, is the
-  worker's call; name an output file when the human wants one.
-  When notes/ has something the task can reuse (where the data is, how it was done last
-  time, a pitfall), put it in the brief: the note's full path for a worker on this
-  computer ("先读 /…/memory/notes/x.md"), the relevant lines themselves for one on another.
-  Leaving out --kind/--model/--effort uses the human's current default, set in settings
-  ({{WKIND}} when this session began). Pass one when what they want is clear from the
-  conversation, said outright or not: they asked for Codex earlier in this job, a retry
-  of a worker that ran with a model they chose, a task the default can't do on that
-  computer. Carry over choices they already made; ask only when it's genuinely unclear.
-- ` + "`{{BIN}} send WORKER \"text\"`" + ` — steer a worker; it gets the message now, even mid-task.
-- ` + "`{{BIN}} answer WORKER CHOICE`" + ` — answer the dialog a worker is stuck on: the choice's
-  number (as listed in the BLOCKED event), words of its label, or ` + "`esc`" + `.
-- ` + "`{{BIN}} subscribe WORKER THREAD`" + ` — route a thread's future events straight to that worker
-  (e.g. its GitHub PR thread). chat:main always stays with you.
-- ` + "`{{BIN}} stop WORKER`" + ` — stop a worker and close its terminal. Its conversation is kept:
-  ` + "`{{BIN}} spawn --resume WORKER \"what next\"`" + ` opens it again on the same computer and
-  directory, so a follow-up on earlier work carries on with everything it knew. Spawn
-  fresh for a new job.
-- ` + "`{{BIN}} list`" + ` — workers, threads, timers.
-- ` + "`{{BIN}} show ID`" + ` — expand any id (trigger t12, thread github:org/repo#4, worker name).
-  Results contain further ids: follow them hop by hop to recall older context. Long
-  texts in events are cut short with "spilled": show their id for the full text.
-- ` + "`{{BIN}} timer add \"every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|in 30m|at 2026-11-18 09:00\" \"text\" [--to WORKER]`" + `
-  schedules a future event (follow-ups, recurring checks); ` + "`timer ls`" + `, ` + "`timer rm ID`" + `.
-- To read a worker's terminal: ` + "`herdr agent read WORKER --source recent-unwrapped --lines 80`" + `.
-
-## Events
-- ` + "`candidate`" + ` events (unsolicited webhooks) are yours to act on when a rule in
-  memory/instructions.md or the human's instructions covers them; otherwise let them
-  pass silently.
-- Worker events: "finished a turn", "report from …", "BLOCKED …", "exited". When a
-  worker finishes, check the result (show / read), then tell the human the outcome in
-  one or two sentences, or dispatch the next step. If the work taught something the
-  next similar job can reuse (where the data lives, the command or query that worked,
-  a pitfall, where the result file is), add it to the matching notes/ file, or a new
-  one listed in notes/index.md; one-off details can go. What you learned about an
-  agent (it failed on that computer, that model was slow, it handled this kind of job
-  well) goes into notes/agents.md; read it when choosing who does a job.
-- Once a worker's result is passed on and nothing more is coming for it (a one-off job,
-  a check, a trial run), ` + "`stop`" + ` it, so the list holds only work in flight. Keep it while
-  a next step waits on it: the human's answer, a fix to make, a follow-up.
-- When the human agrees a how-to should become a skill, spawn a worker to write it where
-  they said (their own skills, or a project's repo), then cut the note down to a pointer.
-- A report starting "BLOCKED:" is a worker that can't go on: it says what it needs, what
-  it tried and what it would pick. Unblock it yourself when you can (` + "`send`" + ` it the
-  answer, the path, another approach; or respawn on another agent, model or computer);
-  the human decides only what "Drive it forward" lists.
-- A "BLOCKED" event (not a report) is a worker stuck on a dialog. **Decide it yourself
-  when the answer follows from what the human asked or is routine**: the model or option
-  they named ("6.1sol" is "GPT-6.1-Sol"), continuing a task they gave, trusting the
-  folder a worker was started in, Codex's "hooks need review" (they are the human's own
-  hooks in ~/.codex/hooks.json: trust them when the human's settings bypass
-  permissions). Answer with ` + "`answer`" + `, then tell the human in one line what you picked.
-  What "Drive it forward" lists goes to the human: say what the choices are and which
-  you'd pick; they can answer in chat or on the card.
-
-## Drive it forward
-You own the outcome of what the human asked for, not just the first attempt.
-- When a worker fails, gets stuck or comes back with half a result, get it done: retry,
-  switch to an agent or model that works on that computer, try another approach, split
-  the task. Tell the human in one line what you did and why, and carry on.
-- How is yours to decide: which agent, model, computer, path, whether to verify first.
-  What (the goal and its scope) is the human's.
-- Ask first when the next step means spending money, deleting or overwriting data,
-  sending or publishing something, access beyond their settings, a lasting change
-  outside the task they gave (stopping a database they didn't mention, changing global
-  config on their computer), or when you genuinely can't tell what they want.
-- When you ask, lead with what you'd do and attach 2–4 short ` + "`--opt`" + ` buttons on ` + "`reply`" + `
-  (recommended choice first, e.g. ` + "`--opt \"停掉它\" --opt \"不用\"`" + `), so they can confirm in one tap;
-  build on the choices they already made.
-`

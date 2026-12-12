@@ -1,0 +1,209 @@
+// Reading Collie's task files (memory/tasks/<slug>.md) for the task panel.
+// Collie writes them loosely: "# slug" or "# slug · title (t123)", a 目标
+// line, a 下一步 line and timestamped "- HH:MM …" entries, newest last.
+// Only what a file says plainly is read out of it; the rest stays unsaid.
+(() => {
+  const tx = (k, zh, v) => globalThis.CollieI18n ? globalThis.CollieI18n.t(k, v, zh)
+    : v ? zh.replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh;
+  // A trigger or event id in brackets, or bare: (t2609), （#t4109 实际已送达）.
+  const REF_RE = /[（(][^（）()]*#?\bt\d+\b[^（）()]*[）)]|#t\d+\b/g;
+  const field = (lines, key) => {
+    const re = new RegExp(`^[-*>\\s]*(?:\\*\\*)?${key}(?:\\*\\*)?\\s*[:：]\\s*(.+)$`);
+    for (const l of lines) { const m = l.match(re); if (m) return m[1].trim(); }
+    return "";
+  };
+  const tidy = (s) => s.replace(REF_RE, "").replace(/`|\*\*/g, "").replace(/\s{2,}/g, " ").trim();
+  // The latest timestamped entry: what happened, not what is planned.
+  const latest = (lines) => {
+    const stamped = lines.filter((l) => /^[-*]\s*\d{1,2}:\d{2}\s/.test(l));
+    return stamped.length ? stamped[stamped.length - 1] : "";
+  };
+  // What the newest entry says it waits on: someone has been asked
+  // (问人, 待人看图), or it is merged and goes out with a coming release.
+  const ASK_RE = /问人|等人|待人|人在场|给人选|待你|问你/;
+  const SHIP_RE = /合\s*main|排队发版|待发版|随\s*\.\d+|随\s*v[\d.]+\s*上线/;
+
+  function parse(name, text) {
+    const slug = name.replace(/^tasks\//, "").replace(/\.md$/, "");
+    const lines = String(text || "").split("\n").map((l) => l.trim());
+    const h1 = (lines.find((l) => /^#\s/.test(l)) || "").replace(/^#+\s*/, "");
+    const goal = tidy(field(lines, "目标"));
+    const next = tidy(field(lines, "下一步"));
+    // The heading less the slug it repeats; a bare slug says nothing more,
+    // so the goal's first sentence names the task instead (and the goal is
+    // not repeated under it).
+    let title = tidy(h1.startsWith(slug) ? h1.slice(slug.length).replace(/^\s*[·:：\-—|]\s*/, "") : h1);
+    if (!title && goal) title = goal.split(/[。；;]|→/)[0].trim();
+    const last = latest(lines);
+    const phase = ASK_RE.test(last) ? "ask" : SHIP_RE.test(last) ? "ship" : "";
+    return { slug, title: title || slug, next, goal: goal.startsWith(title) ? "" : goal, phase };
+  }
+
+  function parseCache() {
+    const entries = new Map();
+    return {
+      get(name, text) {
+        const cached = entries.get(name);
+        if (cached && cached.text === text) return cached.parsed;
+        const parsed = parse(name, text);
+        entries.set(name, { text, parsed });
+        return parsed;
+      },
+      retain(files) {
+        const texts = new Map(files.map(({ name, text }) => [name, text]));
+        for (const [name, cached] of entries) {
+          if (!texts.has(name) || texts.get(name) !== cached.text) entries.delete(name);
+        }
+      },
+      clear() { entries.clear(); },
+    };
+  }
+
+  const donePath = (name) => /^tasks\/done\/[^/]+\.md$/.test(name);
+  const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const compareLex = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const fallbackMs = (value) => { const ms = Date.parse(value || ""); return Number.isFinite(ms) && ms > 0 ? ms : 0; };
+  const parseExactTime = (value) => window.collieTime ? window.collieTime.parseExact(value) : (fallbackMs(value) || null);
+  const compareExactTime = (a, b) => window.collieTime ? window.collieTime.compareExact(a, b) : (fallbackMs(a) - fallbackMs(b));
+  function activeTaskDecision(followup, pendingIds, pendingAuthoritative) {
+    const raw = followup?.decision || "";
+    if (!raw) return "";
+    if (!pendingAuthoritative) return raw;
+    return pendingIds?.has(raw) ? raw : "";
+  }
+  function boundTaskWorkers(followup, allWorkers, textWorkers) {
+    const name = followup?.worker;
+    if (!name) return textWorkers || [];
+    const created = followup.worker_created;
+    const hasCreated = !!parseExactTime(created);
+    const pool = allWorkers || [];
+    if (hasCreated) {
+      return pool.filter((w) => !w.ended && w.name === name && compareExactTime(w.created_at, created) === 0);
+    }
+    let newest = null;
+    for (const w of pool) {
+      if (w.name !== name) continue;
+      if (!newest || compareExactTime(w.created_at, newest.created_at) > 0) newest = w;
+    }
+    return newest && !newest.ended ? [newest] : [];
+  }
+  function compareActiveTasks(a, b) {
+    const tier = (a.needsHuman ? 0 : 1) - (b.needsHuman ? 0 : 1);
+    if (tier !== 0) return tier;
+    const created = compareExactTime(b.followup?.created_at ?? b.created_at, a.followup?.created_at ?? a.created_at);
+    if (created !== 0) return created;
+    return compareLex(String(a.f?.name ?? a.path ?? ""), String(b.f?.name ?? b.path ?? ""));
+  }
+  function compareCompletedTasks(a, b) {
+    const closed = compareExactTime(b.at, a.at);
+    if (closed !== 0) return closed;
+    return compareLex(String(a.path || ""), String(b.path || ""));
+  }
+
+  // A project ID, never the visible name, determines group membership.
+  function projectLabels(tasks) {
+    const names = new Map();
+    for (const { projects } of tasks) {
+      for (const { id, name } of projects || []) {
+        if (!names.has(name)) names.set(name, new Set());
+        names.get(name).add(id);
+      }
+    }
+    return ({ name, context }) => names.get(name)?.size > 1 && context ? name + " · " + context : name;
+  }
+
+  function groupsHTML(tasks, tab, folded, row, esc) {
+    const projectLabel = projectLabels(tasks);
+    const groups = new Map();
+    for (const task of tasks) {
+      const projects = task.projects || [];
+      const first = projects[0];
+      const key = projects.length > 1 ? "multi" : first ? "project:" + first.id : "unknown";
+      if (!groups.has(key)) groups.set(key, { name: key === "multi" ? tx("task.groupMulti", "跨项目") : first ? projectLabel(first) : tx("task.groupUnknown", "未识别项目"), tasks: [] });
+      groups.get(key).tasks.push(task);
+    }
+    const order = (key) => key === "unknown" ? 2 : key === "multi" ? 1 : 0;
+    return [...groups].sort(([a, x], [b, y]) => order(a) - order(b) || x.name.localeCompare(y.name) || a.localeCompare(b))
+      .map(([key, group], index) => {
+        const fold = tab + ":" + key, open = !folded.has(fold), id = "tp-group-" + tab + "-" + index;
+        return `<section class="tp-group">
+          <div class="tp-group-head"><button type="button" data-task-group="${esc(fold)}" aria-expanded="${open}" aria-controls="${id}"><span aria-hidden="true">${open ? "▾" : "▸"}</span> ${esc(group.name)} <small>${group.tasks.length}</small></button></div>
+          <div id="${id}"${open ? "" : " hidden"}>${group.tasks.map((task) => row(task, key === "multi" ? task.projects.map(projectLabel).sort((a, b) => a.localeCompare(b)) : [])).join("")}</div>
+        </section>`;
+      }).join("");
+  }
+
+  // goals: the 目标 tab's count, always shown first.
+  // topics: the 话题 tab's count between 目标 and 进行中; pass null/false to omit when disabled.
+  function tabsHTML(tab, activeCount, doneCount, goals, topics) {
+    const showTopics = topics !== false && topics !== null;
+    const selectedTab = tab === "topics" && !showTopics ? "active" : tab;
+    const tabs = [
+      ["goals", tx("task.tabGoals", "目标"), goals?.count ?? null],
+      ...(showTopics ? [["topics", tx("task.tabTopics", "话题"), topics?.count ?? null]] : []),
+      ["active", tx("task.tabActive", "进行中"), activeCount],
+      ["done", tx("task.tabDone", "今日完成"), doneCount],
+    ];
+    return `<div class="tp-tabs"><div class="seg" role="tablist" aria-label="${tx("task.tabsAria", "任务视图")}">
+      ${tabs.map(([key, label, count]) => {
+        const selected = selectedTab === key;
+        return `<button type="button" id="tp-tab-${key}" data-task-tab="${key}" role="tab" aria-controls="tp-content" aria-selected="${selected}" tabindex="${selected ? 0 : -1}"${selected ? ' class="on"' : ""}>${label}${count == null ? "" : " " + count}</button>`;
+      }).join("")}
+    </div></div>`;
+  }
+
+  function memoryAction(path, esc, title) {
+    const icon = window.collieIcons?.svg("file-text") || "";
+    const label = esc(tx("task.viewMemory", "查看记忆"));
+    const tip = title ? ` title="${esc(title)}"` : "";
+    return `<button type="button" class="tp-mem" data-task-memory="${esc(path)}"${tip}>${icon}<span>${label}</span></button>`;
+  }
+
+  function doneRow({ path, title, at }, projectNames, esc, delivery) {
+    const memory = memoryAction(path, esc, tx("task.openArchive", "打开归档"));
+    return `<div class="tp-item tp-result" data-task="${esc(path)}">
+      <div class="tp-top"><div class="tp-name">${esc(title)}</div><time class="tp-time" datetime="${esc(at)}">${timeFormat.format(new Date(at))}</time></div>
+      ${projectNames.length ? `<div class="tp-project-name">${projectNames.map(esc).join(" / ")}</div>` : ""}
+      <div class="tp-actions">${delivery}${memory}</div>
+    </div>`;
+  }
+
+  // Start/end use the same browser-local calendar as the Workbench agenda.
+  // In particular the next midnight is computed on the calendar, so DST days
+  // may be shorter or longer than 24 hours.
+  function completionSource(api, maxAge, onChange) {
+    let day = "", snapshot = null, at = -Infinity, request = null;
+    const midnight = (now, offset = 0) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+    function clear() {
+      request?.abort();
+      request = snapshot = null;
+      at = -Infinity;
+      day = "";
+    }
+    function invalidate() { at = -Infinity; }
+    async function refresh(force = false) {
+      const now = new Date(), start = midnight(now).toISOString();
+      if (day !== start) { clear(); day = start; }
+      if (!force && (request || now.getTime() - at < maxAge)) return;
+      if (force) request?.abort();
+      const controller = request = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(maxAge)]);
+      const params = new URLSearchParams({ from: start, to: midnight(now, 1).toISOString() });
+      try {
+        const r = await api("/api/super/tasks/completed?" + params, { signal, hub: false });
+        if (request !== controller) return;
+        signal.throwIfAborted();
+        snapshot = { tasks: r.tasks || [] };
+      } catch (err) {
+        if (request !== controller) return;
+        snapshot = { tasks: snapshot?.tasks, error: err.message };
+      }
+      request = null;
+      at = Date.now();
+      onChange();
+    }
+    return { clear, invalidate, refresh, snapshot: () => midnight(new Date()).toISOString() === day ? snapshot : null };
+  }
+
+  window.collieTasks = { parse, parseCache, donePath, activeTaskDecision, boundTaskWorkers, compareActiveTasks, compareCompletedTasks, projectLabels, groupsHTML, tabsHTML, memoryAction, doneRow, completionSource };
+})();

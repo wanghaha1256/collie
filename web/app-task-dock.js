@@ -1,0 +1,243 @@
+collieApp.register(function* (shared) {
+  "use strict";
+  yield { get taskDock() { return taskDock; } };
+
+  const DEFAULT_WIDTH = 314, MIN_WIDTH = 280, MAX_WIDTH = 480, TWO_COLUMNS = 400;
+  const INSET = 12, MIN_CHAT = 560, KEY_STEP = 16, WIDTH_KEY = "taskDockWidth", PIN_KEY = "taskDockPinned";
+  const { $, ico, store, narrow, narrowMQ } = shared;
+  const app = $("#app"), view = $("#v-collie"), chat = $("#v-collie > .chatbg");
+  const panel = $("#task-panel"), opener = $("#task-btn");
+  const composer = $("#super-composer"), inputBox = $(".cbox", composer);
+  const handle = $("#task-dock-handle"), restore = $("#task-dock-restore");
+  const savedWidth = store.get(WIDTH_KEY, DEFAULT_WIDTH);
+  let preferredWidth = Number.isInteger(savedWidth) && savedWidth >= MIN_WIDTH && savedWidth <= MAX_WIDTH ? savedWidth : DEFAULT_WIDTH;
+  let preferredPinned = store.get(PIN_KEY, false) === true;
+  let pinned = false, collapsed = false, drag = null;
+  let available = 0, width = DEFAULT_WIDTH;
+  const pinHintHTML = '<p class="tp-pin-hint" id="tp-pin-hint" role="status" hidden></p>';
+  const syncRestore = () => { restore.innerHTML = ico("pin") + (globalThis.CollieI18n?.t("collie.tasksLabel") ?? "任务"); };
+  syncRestore();
+  globalThis.CollieI18n?.onChange?.(syncRestore);
+
+  const pinMarkup = () => `<button type="button" class="btn small tp-pin" data-task-control="pin">${ico("pin")}<span>${globalThis.CollieI18n?.t("task.dockPin") ?? "钉住"}</span></button>`;
+
+  function controlsHTML(includePin = false) {
+    const collapse = globalThis.CollieI18n?.t("task.dockCollapse") ?? "收起到右侧";
+    const closeLbl = globalThis.CollieI18n?.t("task.dockClose") ?? "关闭任务";
+    return `<div class="tp-controls">
+      ${includePin ? pinMarkup() : ""}
+      <button type="button" class="icon-btn tp-collapse" data-task-control="collapse" aria-label="${collapse}" title="${collapse}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+      <button type="button" class="icon-btn" data-task-control="close" aria-label="${closeLbl}" title="${closeLbl}">${ico("x")}</button>
+    </div>`;
+  }
+
+  function syncControls() {
+    const button = $("[data-task-control=pin]", panel);
+    if (!button) return;
+    const canPin = available >= DEFAULT_WIDTH;
+    const hint = $("#tp-pin-hint", panel);
+    const narrowHint = app.classList.contains("sidebar-collapsed")
+      ? (globalThis.CollieI18n?.t("task.dockNarrowCollapsed") ?? "窗口较窄，拉宽窗口后可钉住")
+      : (globalThis.CollieI18n?.t("task.dockNarrow") ?? "窗口较窄，收起左侧列表或拉宽窗口后可钉住");
+    const unpinLbl = globalThis.CollieI18n?.t("task.dockUnpin") ?? "取消钉住";
+    const pinLbl = globalThis.CollieI18n?.t("task.dockPin") ?? "钉住";
+    button.setAttribute("aria-pressed", String(pinned));
+    button.setAttribute("aria-disabled", String(!pinned && !canPin));
+    button.title = pinned ? unpinLbl : canPin ? (globalThis.CollieI18n?.t("task.dockPinTitle") ?? "将任务钉到聊天右侧") : narrowHint;
+    const label = $("span", button), pinLabel = pinned ? (globalThis.CollieI18n?.t("task.dockUnpinShort") ?? "取消") : pinLbl;
+    button.setAttribute("aria-label", pinned ? unpinLbl : pinLbl);
+    if (label.textContent !== pinLabel) label.textContent = pinLabel;
+    const hintText = narrowHint + (globalThis.CollieI18n?.isEn?.() ? "." : "。");
+    if (hint.textContent !== hintText) hint.textContent = hintText;
+    if (pinned || canPin || narrow()) {
+      hint.hidden = true;
+      button.removeAttribute("aria-describedby");
+    }
+  }
+
+  function availableWidth(frame = view.getBoundingClientRect()) {
+    return narrow() ? 0 : Math.min(MAX_WIDTH, Math.floor(frame.width) - MIN_CHAT - INSET * 2);
+  }
+
+  function canRestore() {
+    return preferredPinned && shared.view === "collie" && shared.taskAuthenticated && availableWidth() >= MIN_WIDTH;
+  }
+
+  function updateLayout() {
+    syncLayoutMetrics();
+    const open = !panel.hidden;
+    const frame = view.getBoundingClientRect();
+    available = availableWidth(frame);
+    pinned = preferredPinned && open && available >= MIN_WIDTH;
+    if (!pinned) collapsed = false;
+    if (!pinned && drag && handle.hasPointerCapture(drag.id)) handle.releasePointerCapture(drag.id);
+    width = Math.min(preferredWidth, Math.max(MIN_WIDTH, available));
+    view.toggleAttribute("data-task-docked", pinned && !collapsed);
+    panel.toggleAttribute("data-pinned", pinned);
+    if (pinned) {
+      view.style.setProperty("--task-dock-right", (innerWidth - frame.right + INSET) + "px");
+      view.style.setProperty("--task-dock-width", width + "px");
+      view.style.setProperty("--task-dock-reserve", (width + INSET * 2) + "px");
+      handle.setAttribute("aria-valuemax", available);
+      handle.setAttribute("aria-valuenow", width);
+      handle.setAttribute("aria-valuetext", globalThis.CollieI18n?.t("task.dockPx", { n: width }) ?? (width + " 像素"));
+    }
+    if (open) {
+      const bottom = (pinned ? inputBox : composer).getBoundingClientRect().top - INSET;
+      if (pinned) {
+        const top = chat.getBoundingClientRect().top + INSET;
+        view.style.setProperty("--task-dock-top", top + "px");
+        view.style.setProperty("--task-panel-height", Math.max(0, bottom - top) + "px");
+      } else if (panel.offsetParent) {
+        // The opening animation translates the panel. Measure its layout position.
+        const parent = panel.offsetParent;
+        const top = parent.getBoundingClientRect().top + parent.clientTop + panel.offsetTop;
+        view.style.setProperty("--task-panel-height", Math.max(0, bottom - top) + "px");
+      }
+    }
+    panel.toggleAttribute("data-two-columns", pinned && width >= TWO_COLUMNS);
+    panel.setAttribute("role", pinned ? "complementary" : "dialog");
+    panel.inert = collapsed;
+    handle.hidden = restore.hidden = !pinned;
+    for (const el of [panel, handle, restore]) el.toggleAttribute("data-collapsed", collapsed);
+    handle.inert = collapsed;
+    restore.inert = !collapsed;
+    opener.setAttribute("aria-expanded", String(open && !collapsed));
+    opener.classList.toggle("on", open && !collapsed);
+    syncControls();
+  }
+
+  function syncPanel() {
+    collapsed = false;
+    updateLayout();
+  }
+
+  function close() {
+    if (pinned) store.set(PIN_KEY, preferredPinned = false);
+    // Hide the panel through the normal dismissal path before clearing its dock layout.
+    shared.dismissTaskPanel();
+    opener.focus({ preventScroll: true });
+  }
+
+  function focusPinned() {
+    collapsed = false;
+    updateLayout();
+    $("[data-task-control=pin]", panel)?.focus({ preventScroll: true });
+  }
+
+  function activate(control) {
+    switch (control) {
+      case "pin":
+        if (pinned) { close(); return; }
+        if (available < DEFAULT_WIDTH) {
+          const hint = $("#tp-pin-hint", panel);
+          hint.hidden = false;
+          $("[data-task-control=pin]", panel).setAttribute("aria-describedby", hint.id);
+          return;
+        }
+        store.set(PIN_KEY, preferredPinned = true);
+        updateLayout();
+        return;
+      case "collapse":
+        collapsed = true;
+        updateLayout();
+        restore.focus({ preventScroll: true });
+        return;
+      case "close":
+        close();
+    }
+  }
+
+  function resize(next, limit = available) {
+    preferredWidth = Math.max(MIN_WIDTH, Math.min(next, limit));
+    updateLayout();
+    if (!drag) store.set(WIDTH_KEY, preferredWidth);
+  }
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || drag) return;
+    drag = { id: event.pointerId, x: event.clientX, width, preferredWidth };
+    handle.setPointerCapture(event.pointerId);
+    document.body.setAttribute("data-task-resizing", "");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (drag?.id !== event.pointerId) return;
+    const delta = drag.x - event.clientX;
+    if (delta) resize(Math.round(drag.width + delta));
+    else resize(drag.preferredWidth, MAX_WIDTH);
+  });
+  handle.addEventListener("lostpointercapture", () => {
+    if (!drag) return;
+    if (preferredWidth !== drag.preferredWidth) store.set(WIDTH_KEY, preferredWidth);
+    drag = null;
+    document.body.removeAttribute("data-task-resizing");
+  });
+  handle.addEventListener("dblclick", () => resize(DEFAULT_WIDTH, MAX_WIDTH));
+  handle.addEventListener("keydown", (event) => {
+    const next = { ArrowLeft: width + KEY_STEP, ArrowRight: width - KEY_STEP, Home: MIN_WIDTH, End: available, Enter: DEFAULT_WIDTH }[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    resize(next, event.key === "Enter" ? MAX_WIDTH : available);
+  });
+  restore.addEventListener("click", focusPinned);
+
+  function restoreSavedPin() {
+    if (panel.hidden && canRestore()) shared.toggleTaskPanel(true);
+  }
+
+  const head = $(".d-head", view);
+  const decided = globalThis.document?.getElementById?.("decided") || null;
+  let observedUpdateBar = null;
+  function syncLayoutMetrics() {
+    const rootStyle = globalThis.document?.documentElement?.style;
+    const headRect = head?.getBoundingClientRect?.();
+    if (headRect && headRect.height > 0) {
+      rootStyle?.setProperty?.("--collie-head-h", Math.ceil(headRect.height) + "px");
+      const chatTop = chat?.getBoundingClientRect?.().top || 0;
+      const topLimit = Math.max(headRect.bottom || 0, chatTop);
+      const ptxBar = $("#ptx-bar"), pendingWrap = $("#pending-wrap");
+      const ptxAnchor = ptxBar && !ptxBar.hidden ? (ptxBar.querySelector?.(".ptx-bar-note, .ptx-bar-row") || ptxBar) : null;
+      const ptxRect = ptxAnchor ? ptxAnchor.getBoundingClientRect?.() : null;
+      const pendingRect = pendingWrap && !pendingWrap.hidden ? pendingWrap.getBoundingClientRect?.() : null;
+      const ptxVisible = !!(ptxRect && ptxRect.height > 0);
+      const pendingVisible = !!(pendingRect && pendingRect.height > 0);
+      const anchorTop = ptxVisible ? ptxRect.top : pendingVisible ? pendingRect.top : (composer?.getBoundingClientRect?.().top || 0);
+      if (anchorTop > 0) {
+        const avail = Math.max(0, Math.floor((anchorTop - 6) - (topLimit + 6)));
+        view.style.setProperty("--composer-overlay-max", avail + "px");
+      }
+      const lift = ptxVisible && pendingVisible ? Math.max(0, Math.ceil(pendingRect.top - ptxRect.top)) : 0;
+      view.style.setProperty("--pending-list-lift", lift + "px");
+    }
+    const ub = globalThis.document?.getElementById?.("update-bar") || null;
+    if (ub !== observedUpdateBar) {
+      if (observedUpdateBar) observer.unobserve?.(observedUpdateBar);
+      observedUpdateBar = ub;
+      if (observedUpdateBar) observer.observe?.(observedUpdateBar);
+    }
+    const ubHeight = ub && !ub.hidden ? Math.ceil(ub.getBoundingClientRect?.().height || 0) : 0;
+    if (ubHeight > 0) rootStyle?.setProperty?.("--update-bar-h", ubHeight + "px");
+    else rootStyle?.removeProperty?.("--update-bar-h");
+    const dec = decided || globalThis.document?.getElementById?.("decided") || null;
+    const decHeight = dec && !dec.hidden ? Math.ceil(dec.getBoundingClientRect?.().height || 0) : 0;
+    if (decHeight > 0) rootStyle?.setProperty?.("--decided-h", decHeight + "px");
+    else rootStyle?.removeProperty?.("--decided-h");
+  }
+
+  function syncSize() {
+    syncLayoutMetrics();
+    if (panel.hidden) restoreSavedPin();
+    else updateLayout();
+  }
+
+  const observer = new ResizeObserver(syncSize);
+  for (const el of [view, head, $(".crew-strip", view), $("#resource-alert-bar"), $("#super-search"), composer, decided]) if (el) observer.observe(el);
+  if (typeof MutationObserver === "function") {
+    if (globalThis.document?.body) new MutationObserver(syncLayoutMetrics).observe(globalThis.document.body, { childList: true });
+    if (decided) new MutationObserver(syncLayoutMetrics).observe(decided, { attributes: true, attributeFilter: ["hidden"] });
+  }
+  syncLayoutMetrics();
+  narrowMQ.addEventListener("change", syncSize);
+
+  const taskDock = { get pinned() { return pinned; }, get pinHTML() { return pinMarkup(); }, canRestore, restoreSavedPin, controlsHTML, pinHintHTML, syncControls, syncPanel, focusPinned, activate };
+});

@@ -2,6 +2,9 @@ package collie
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -9,30 +12,64 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // readFile lets the web app show or download a file an agent mentions (a report
-// it wrote, a chart it drew), read-only. Bytes go out as an opaque download so
-// a browser never runs them unless ?as=html is requested for an .html/.htm
-// file, which renders inside a strict opaque-origin CSP sandbox.
+// it wrote, a chart it drew), read-only. Bytes go out as an opaque attachment.
+// The HTML mode raises the text limit for the sandboxed file reader.
 const (
 	fileTextMax     = 1 << 20
 	fileHTMLMax     = 5 << 20
 	fileImageMax    = 20 << 20
 	fileDownloadMax = 100 << 20
-	htmlSandboxCSP  = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
 )
+
+func isHTMLFileRequest(q url.Values) bool {
+	return q.Get("as") == "html" && q.Get("download") != "1" && isHTMLPath(q.Get("path"))
+}
 
 func isHTMLPath(p string) bool {
 	ext := strings.ToLower(path.Ext(strings.TrimSpace(p)))
 	return ext == ".html" || ext == ".htm"
 }
 
-func setHTMLSandboxHeaders(h http.Header) {
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Del("Content-Disposition")
-	h.Set("Content-Security-Policy", htmlSandboxCSP)
+// isImagePath: a picture the web app shows (IMG_EXT in app.js).
+func isImagePath(p string) bool {
+	switch strings.ToLower(path.Ext(strings.TrimSpace(p))) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico":
+		return true
+	}
+	return false
+}
+
+func setFileAttachmentHeaders(h http.Header, disposition string) {
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Disposition", disposition)
+	h.Set("Content-Security-Policy", "sandbox")
 	h.Set("Cache-Control", "no-store")
+}
+
+// Old HTML links opened /api/file as a document. Keep them pointing at the
+// reader so an HTML file never runs as the top-level API response.
+func (s *Server) routeFile(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if r.Header.Get("Sec-Fetch-Dest") == "document" && isHTMLFileRequest(q) {
+		file := url.Values{"path": {q.Get("path")}}
+		if q.Has("machine") {
+			file.Set("machine", q.Get("machine"))
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/#/file?"+file.Encode(), http.StatusFound)
+		return
+	}
+	s.readFile(w, r)
+}
+
+// Hash the preview bytes, including on HTTP where browsers lack Web Crypto.
+func filePreviewVersion(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:4])[:7]
 }
 
 func attachmentDisposition(p string) string {
@@ -56,7 +93,12 @@ func attachmentDisposition(p string) string {
 	return `attachment; filename="` + fallback + `"; filename*=UTF-8''` + url.PathEscape(name)
 }
 
+func fileTiming(h http.Header, name string, since time.Time) {
+	h.Add("Server-Timing", fmt.Sprintf("%s;dur=%.2f", name, time.Since(since).Seconds()*1000))
+}
+
 func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	q := r.URL.Query()
 	rawPath := q.Get("path")
 	as := q.Get("as")
@@ -70,10 +112,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case os.IsNotExist(err):
 		if !s.node && s.herdr != nil {
-			if download && s.tryRemoteDownloadFile(w, r, rawPath) {
-				return
-			}
-			if !download && as == "html" && s.tryRemoteHTMLFile(w, r, rawPath) {
+			if download && !q.Has("machine") && s.tryRemoteDownloadFile(w, r, rawPath) {
 				return
 			}
 		}
@@ -84,6 +123,13 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		return
 	case fi.IsDir():
 		writeJSON(w, 400, map[string]any{"error": "这是一个文件夹"})
+		return
+	case !fi.Mode().IsRegular():
+		writeJSON(w, 400, map[string]any{"error": "仅支持普通文件"})
+		return
+	}
+	if !download && as == "html" && fi.Size() > fileHTMLMax {
+		writeJSON(w, 413, map[string]any{"error": "HTML 文件超过 5 MB，无法预览"})
 		return
 	}
 	if download && fi.Size() > fileDownloadMax {
@@ -99,10 +145,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 
 	if download {
 		h := w.Header()
-		h.Set("Content-Type", "application/octet-stream")
-		h.Set("Content-Disposition", attachmentDisposition(p))
-		h.Set("Content-Security-Policy", "sandbox")
-		h.Set("Cache-Control", "no-store")
+		setFileAttachmentHeaders(h, attachmentDisposition(p))
 		h.Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 		h.Set("X-File-Kind", "download")
 		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
@@ -112,27 +155,45 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if as == "html" {
-		b, _ := io.ReadAll(io.LimitReader(f, fileHTMLMax))
+		b, err := io.ReadAll(io.LimitReader(f, fileHTMLMax+1))
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "无法读取 HTML 文件"})
+			return
+		}
+		if len(b) > fileHTMLMax {
+			writeJSON(w, 413, map[string]any{"error": "HTML 文件超过 5 MB，无法预览"})
+			return
+		}
 		if bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
 			writeJSON(w, 400, map[string]any{"error": "这个文件不是有效的 HTML 文本"})
 			return
 		}
 		h := w.Header()
-		setHTMLSandboxHeaders(h)
+		setFileAttachmentHeaders(h, "attachment")
 		h.Set("X-File-Kind", "html")
-		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
+		h.Set("X-File-Version", filePreviewVersion(b))
+		h.Set("X-File-Size", strconv.Itoa(len(b)))
+		h.Set("Content-Length", strconv.Itoa(len(b)))
 		h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
-		w.Write(b)
+		fileTiming(h, "file_read", started)
+		if r.Method != http.MethodHead {
+			w.Write(b)
+		}
 		return
 	}
 
+	isImage := as == "image" || as == "thumb"
 	limit := int64(fileTextMax)
-	if as == "image" {
+	if isImage {
 		limit = fileImageMax
 	}
-	b, _ := io.ReadAll(io.LimitReader(f, limit))
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "无法读取文件"})
+		return
+	}
 	kind := "text"
-	if as == "image" {
+	if isImage {
 		kind = "image"
 	} else if bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
 		kind, b = "binary", nil
@@ -141,14 +202,24 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		kind, b = "binary", nil
 	}
 	h := w.Header()
-	h.Set("Content-Type", "application/octet-stream")
-	h.Set("Content-Disposition", "attachment")
-	h.Set("Content-Security-Policy", "sandbox")
-	h.Set("Cache-Control", "no-store")
+	if kind == "image" && as == "thumb" {
+		if t, ok := makeThumb(b); ok {
+			b = t
+			h.Set("X-File-Thumb", "1")
+		}
+	}
+	setFileAttachmentHeaders(h, "attachment")
 	h.Set("X-File-Kind", kind)
+	if kind == "text" {
+		h.Set("X-File-Version", filePreviewVersion(b))
+		h.Set("Content-Length", strconv.Itoa(len(b)))
+	}
 	h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
 	h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
-	w.Write(b)
+	fileTiming(h, "file_read", started)
+	if r.Method != http.MethodHead {
+		w.Write(b)
+	}
 }
 
 // tryRemoteDownloadFile looks across connected online nodes when a direct
@@ -191,47 +262,6 @@ func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, r
 		}
 		w.WriteHeader(resp.StatusCode)
 		io.Copy(w, io.LimitReader(resp.Body, fileDownloadMax+4096))
-		return true
-	}
-	return false
-}
-
-// tryRemoteHTMLFile looks across connected online nodes when a direct ?as=html
-// link hits the hub without a machine parameter and the file is not on the hub.
-func (s *Server) tryRemoteHTMLFile(w http.ResponseWriter, r *http.Request, rawPath string) bool {
-	for _, m := range s.herdr.Machines() {
-		if m.Local || !m.Online {
-			continue
-		}
-		client, err := s.herdr.Client(m.ID)
-		if err != nil {
-			continue
-		}
-		u := "http://node/api/file?as=html&path=" + url.QueryEscape(rawPath)
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode == http.StatusNotFound {
-			resp.Body.Close()
-			continue
-		}
-		defer resp.Body.Close()
-		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path"} {
-			if v := resp.Header.Get(k); v != "" {
-				h.Set(k, v)
-			}
-		}
-		if resp.StatusCode == http.StatusOK {
-			setHTMLSandboxHeaders(h)
-		}
-		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, io.LimitReader(resp.Body, fileHTMLMax+4096))
 		return true
 	}
 	return false

@@ -1,0 +1,96 @@
+package extproto
+
+const MInboxLarkAction = "connector.inbox.lark_action"
+
+// LarkInbox describes the current signed-in account's emoji picker and chat mode.
+type LarkInbox struct {
+	TopicMode   bool        `json:"topic_mode"`
+	Emoji       []LarkEmoji `json:"emoji"`
+	RecentEmoji []string    `json:"recent_emoji,omitempty"`
+}
+
+type LarkEmoji struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	URL   string `json:"url,omitempty"`
+}
+
+type LarkReaction struct {
+	Key   string   `json:"key"`
+	Count int      `json:"count"`
+	Names []string `json:"names,omitempty"`
+	Mine  bool     `json:"mine"`
+}
+
+// LarkForward contains the original entries in a merged forward.
+type LarkForward struct {
+	Type    string             `json:"type,omitempty"` // topic or messages, empty if undetermined
+	Count   int                `json:"count"`
+	Entries []LarkForwardEntry `json:"entries"`
+}
+
+type LarkForwardEntry struct {
+	SenderName   string       `json:"sender_name,omitempty"`
+	SenderAvatar string       `json:"sender_avatar,omitempty"` // source HTTPS URL, signed by the hub on output
+	Text         string       `json:"text"`
+	View         *MessageView `json:"view,omitempty"`
+}
+
+// InboxPosition identifies a row in the conversation's badge stream. Replies
+// inside topics use a separate r:<thread ID> stream.
+type InboxPosition struct {
+	Stream   string `json:"stream"`
+	Position int64  `json:"position"`
+	Badge    int64  `json:"badge"`
+	Badged   bool   `json:"badged,omitempty"`
+	Proof    string `json:"proof,omitempty"`
+}
+
+type LarkReplyQuote struct {
+	MessageID  string `json:"message_id"`
+	SenderName string `json:"sender_name"`
+	Summary    string `json:"summary"`
+}
+
+type LarkMessage struct {
+	ReplyQuote      *LarkReplyQuote    `json:"reply_quote,omitempty"`
+	InboxPosition   *InboxPosition     `json:"inbox_position,omitempty"`
+	CommentBoundary *InboxReadBoundary `json:"comment_boundary,omitempty"`
+	UnreadComments  bool               `json:"unread_comments,omitempty"`
+	CanRecall       bool               `json:"can_recall,omitempty"`
+	Reactions       []LarkReaction     `json:"reactions,omitempty"`
+	ThreadID        string             `json:"thread_id,omitempty"`
+	RootID          string             `json:"root_id,omitempty"`
+	ReplyCount      int                `json:"reply_count,omitempty"`
+	Subscribed      *bool              `json:"subscribed,omitempty"`
+}
+
+type InboxLarkActionRequest struct {
+	ChatID    string `json:"chat_id"`
+	Action    string `json:"action"`
+	MessageID string `json:"message_id,omitempty"`
+	ThreadID  string `json:"thread_id,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Active    *bool  `json:"active,omitempty"`
+	Target    string `json:"target,omitempty"`
+}
+
+type LarkGroupRead struct {
+	Read   int `json:"read"`
+	Unread int `json:"unread"`
+}
+
+type LarkGroupReader struct {
+	Name   string `json:"name"`
+	Avatar string `json:"avatar,omitempty"`
+}
+
+type LarkGroupReaders struct {
+	Read   []LarkGroupReader `json:"read"`
+	Unread []LarkGroupReader `json:"unread"`
+}
+
+type InboxLarkActionResult struct {
+	Messages     []Message         `json:"messages,omitempty"`
+	GroupReaders *LarkGroupReaders `json:"group_readers,omitempty"`
+}

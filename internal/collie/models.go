@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -9,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,7 +24,7 @@ type ModelOpt struct {
 	ID      string   `json:"id"`
 	Label   string   `json:"label,omitempty"`
 	Note    string   `json:"note,omitempty"`
-	Efforts []string `json:"efforts,omitempty"` // empty: the kind's efforts
+	Efforts []string `json:"efforts"` // nil: the kind's efforts; empty: none
 }
 
 type ModelInfo struct {
@@ -33,6 +33,8 @@ type ModelInfo struct {
 	Efforts       []string   `json:"efforts"`
 	Default       string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
 	DefaultEffort string     `json:"default_effort,omitempty"`
+	Stale         bool       `json:"stale,omitempty"`
+	Cached        bool       `json:"cached,omitempty"` // serving a prior successful catalog after a failed probe
 }
 
 var allEfforts = []string{"low", "medium", "high", "xhigh", "max"}
@@ -52,11 +54,34 @@ func modelArgs(kind, model, effort string) []string {
 		if model != "" {
 			a = append(a, "--model", model)
 		}
-		if effort != "" {
+		if effort != "" && (kinds[kind] != "agy" || agyTakesEffort(model)) {
 			a = append(a, "--effort", effort)
 		}
 	}
 	return a
+}
+
+// agyTakesEffort: whether Antigravity takes --effort with this model. It
+// refuses to start when the id already names a level ("…-high", kept in
+// settings from before models and levels were picked apart) or the model has
+// no levels (Claude's). A model it has not listed is left to it to judge.
+func agyTakesEffort(model string) bool {
+	if model == "" {
+		return true
+	}
+	if _, level := agySplit(model); level != "" {
+		return false
+	}
+	known := false
+	for _, v := range agyKnownVariants() {
+		if id, level := agySplit(v.ID); id == model {
+			if level != "" {
+				return true
+			}
+			known = true
+		}
+	}
+	return !known
 }
 
 // bypassArgs: the launch flag that turns off an agent's permission prompts.
@@ -77,7 +102,7 @@ func withBypass(args []string, kind string, ask bool) []string {
 		return args
 	}
 	for _, f := range bypassArgs(kind) {
-		if !contains(args, f) {
+		if !slices.Contains(args, f) {
 			args = append(args, f)
 		}
 	}
@@ -86,14 +111,79 @@ func withBypass(args []string, kind string, ask bool) []string {
 
 func strconvQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
-var modelCache = struct {
+const modelCacheTTL = 10 * time.Minute
+
+type modelCache struct {
 	sync.Mutex
-	m map[string]modelMark
-}{m: map[string]modelMark{}}
+	entries map[string]*modelMark
+}
 
 type modelMark struct {
-	at   time.Time
+	at      time.Time
+	info    *ModelInfo
+	pending *modelProbe
+}
+
+type modelProbe struct {
+	done chan struct{}
 	info *ModelInfo
+}
+
+func (c *modelCache) get(ctx context.Context, kind string, refresh bool, probe func(context.Context) (*ModelInfo, bool)) (*ModelInfo, error) {
+	c.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]*modelMark)
+	}
+	mk := c.entries[kind]
+	if mk == nil {
+		mk = &modelMark{}
+		c.entries[kind] = mk
+	}
+	p := mk.pending
+	if p == nil && !refresh && mk.info != nil && !mk.info.Stale && time.Since(mk.at) < modelCacheTTL {
+		info := mk.info
+		c.Unlock()
+		return info, nil
+	}
+	if p == nil {
+		p = &modelProbe{done: make(chan struct{})}
+		mk.pending = p
+		go c.fetch(ctx, mk, p, probe)
+	}
+	c.Unlock()
+	select {
+	case <-p.done:
+		return p.info, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *modelCache) fetch(ctx context.Context, mk *modelMark, p *modelProbe, probe func(context.Context) (*ModelInfo, bool)) {
+	// A browser changing its selection can cancel its own wait. The probe is
+	// shared with other requests and has its own deadline.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	info, ok := probe(ctx)
+	c.Lock()
+	defer c.Unlock()
+	if info.Models == nil {
+		info.Models = []ModelOpt{}
+	}
+	if ok && len(info.Models) > 0 {
+		mk.info, mk.at = info, time.Now()
+	} else {
+		if mk.info != nil {
+			last := *mk.info
+			info = &last
+			info.Cached = true
+			mk.info = info
+		}
+		info.Stale = true
+	}
+	p.info = info
+	mk.pending = nil
+	close(p.done)
 }
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
@@ -106,47 +196,36 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "unknown agent kind"})
 		return
 	}
-	modelCache.Lock()
-	mk := modelCache.m[kind]
-	modelCache.Unlock()
-	if mk.info == nil || time.Since(mk.at) > 10*time.Minute || r.URL.Query().Get("refresh") != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-		defer cancel()
+	info, err := s.models.get(r.Context(), kind, r.URL.Query().Get("refresh") != "", func(ctx context.Context) (*ModelInfo, bool) {
 		info := &ModelInfo{Kind: kind, Efforts: allEfforts}
 		switch kind {
 		case "claude":
 			s.claudeModels(info)
 		case "codex":
-			s.codexModels(ctx, info)
+			return info, s.codexModels(ctx, info)
 		case "agy":
-			s.agyModels(ctx, info)
+			return info, s.agyModels(ctx, info)
 		}
-		if info.Models == nil {
-			info.Models = []ModelOpt{}
-		}
-		mk = modelMark{at: time.Now(), info: info}
-		modelCache.Lock()
-		modelCache.m[kind] = mk
-		modelCache.Unlock()
+		return info, true
+	})
+	if err == nil {
+		writeJSON(w, 200, info)
 	}
-	writeJSON(w, 200, mk.info)
 }
 
 // claudeSettings is the part of Claude Code's settings.json that matters here.
 type claudeSettings struct {
-	Model  string            `json:"model"`
-	Effort string            `json:"effortLevel"`
-	Env    map[string]string `json:"env"`
+	Model              string            `json:"model"`
+	Effort             string            `json:"effortLevel"`
+	Env                map[string]string `json:"env"`
+	AutoCompactWindow  json.RawMessage   `json:"autoCompactWindow"`
+	AutoCompactEnabled *bool             `json:"autoCompactEnabled"`
+	ModelSettings      map[string]struct {
+		AutoCompactWindow json.RawMessage `json:"autoCompactWindow"`
+	} `json:"modelSettings"`
 }
 
-func (s *Server) readClaudeSettings() claudeSettings {
-	var c claudeSettings
-	root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
-	if b, err := os.ReadFile(filepath.Join(root, "settings.json")); err == nil {
-		json.Unmarshal(b, &c)
-	}
-	return c
-}
+func (s *Server) readClaudeSettings() claudeSettings { return claudeSettingsAt(claudeRoot(s.home)) }
 
 // claudeEnv is a variable from Claude's settings, else the process environment.
 func (c claudeSettings) env(k string) string {
@@ -168,7 +247,7 @@ func (s *Server) claudeModels(info *ModelInfo) {
 	}
 	// Aliases first, showing what each points to when a gateway remaps them.
 	for _, a := range []struct{ id, env string }{{"opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"}, {"sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"}, {"haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"}} {
-		add(ModelOpt{ID: a.id, Label: strings.Title(a.id), Note: cfg.env(a.env)})
+		add(ModelOpt{ID: a.id, Label: aliasLabel(a.id), Note: cfg.env(a.env)})
 	}
 	// A gateway declares its models and what they support:
 	// "model=effort,xhigh_effort,max_effort;other=effort".
@@ -178,7 +257,7 @@ func (s *Server) claudeModels(info *ModelInfo) {
 		if id == "" {
 			continue
 		}
-		o := ModelOpt{ID: id, Efforts: []string{}}
+		o := ModelOpt{ID: id}
 		for _, c := range strings.Split(caps, ",") {
 			switch strings.TrimSpace(c) {
 			case "effort":
@@ -195,10 +274,21 @@ func (s *Server) claudeModels(info *ModelInfo) {
 	for _, o := range gw {
 		add(o)
 	}
-	add(ModelOpt{ID: cfg.Model})
+	add(ModelOpt{ID: cfg.Model, Label: aliasLabel(cfg.Model)})
 }
 
-func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
+var bareAlias = regexp.MustCompile(`^[a-z]+$`)
+
+// aliasLabel names a bare model alias ("fable") the way the built-in ones are
+// named; a full model id is shown as it is.
+func aliasLabel(id string) string {
+	if !bareAlias.MatchString(id) {
+		return ""
+	}
+	return strings.ToUpper(id[:1]) + id[1:]
+}
+
+func (s *Server) codexModels(ctx context.Context, info *ModelInfo) bool {
 	home := s.codexHome()
 	// The configured default (config.toml's top-level model / model_reasoning_effort).
 	if b, err := os.ReadFile(filepath.Join(home, "config.toml")); err == nil {
@@ -226,6 +316,7 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 			info.Models = append(info.Models, m)
 		}
 	}
+	discovered := len(info.Models) > 0
 	if info.Default != "" {
 		found := false
 		for _, m := range info.Models {
@@ -235,53 +326,35 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 			info.Models = append([]ModelOpt{{ID: info.Default, Note: "当前默认"}}, info.Models...)
 		}
 	}
-	union := map[string]bool{}
-	for _, m := range info.Models {
-		for _, e := range m.Efforts {
-			union[e] = true
-		}
+	if e := unionEfforts(info.Models); e != nil {
+		info.Efforts = e
 	}
-	if len(union) > 0 {
-		info.Efforts = nil
-		for _, e := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
-			if union[e] {
-				info.Efforts = append(info.Efforts, e)
-			}
-		}
-	}
+	return discovered
 }
 
-// codexModelList asks a short-lived `codex app-server` (stdio, JSON lines).
-func codexModelList(ctx context.Context, bin string) []ModelOpt {
-	cmd := exec.CommandContext(ctx, bin, "app-server")
-	in, _ := cmd.StdinPipe()
-	out, _ := cmd.StdoutPipe()
-	if cmd.Start() != nil {
-		return nil
-	}
-	defer func() { in.Close(); cmd.Process.Kill(); cmd.Wait() }()
-	send := func(v any) { in.Write(append(jsonNoEscape(v), '\n')) }
-	sc := bufio.NewScanner(out)
-	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
-	wait := func(id int) json.RawMessage {
-		for sc.Scan() {
-			var m struct {
-				ID     *int            `json:"id"`
-				Method string          `json:"method"`
-				Result json.RawMessage `json:"result"`
-			}
-			if json.Unmarshal(sc.Bytes(), &m) == nil && m.ID != nil && *m.ID == id && m.Method == "" {
-				return m.Result
+// effortOrder: every thinking level, lowest first.
+var effortOrder = []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+
+// unionEfforts: the levels any of the models offers, in order (nil: none).
+func unionEfforts(models []ModelOpt) []string {
+	var out []string
+	for _, e := range effortOrder {
+		for _, m := range models {
+			if slices.Contains(m.Efforts, e) {
+				out = append(out, e)
+				break
 			}
 		}
+	}
+	return out
+}
+
+// codexModelList asks a short-lived `codex app-server` for its models.
+func codexModelList(ctx context.Context, bin string) []ModelOpt {
+	raw, err := codexOnce(ctx, bin, "model/list", map[string]any{})
+	if err != nil {
 		return nil
 	}
-	send(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{"clientInfo": map[string]any{"name": "collie", "version": "1"}}})
-	if wait(1) == nil {
-		return nil
-	}
-	send(map[string]any{"method": "initialized", "params": map[string]any{}})
-	send(map[string]any{"id": 2, "method": "model/list", "params": map[string]any{}})
 	var res struct {
 		Data []struct {
 			ID      string `json:"id"`
@@ -294,7 +367,9 @@ func codexModelList(ctx context.Context, bin string) []ModelOpt {
 			} `json:"supportedReasoningEfforts"`
 		} `json:"data"`
 	}
-	json.Unmarshal(wait(2), &res)
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil
+	}
 	var list []ModelOpt
 	for _, d := range res.Data {
 		if d.Hidden {
@@ -304,31 +379,16 @@ func codexModelList(ctx context.Context, bin string) []ModelOpt {
 		if id == "" {
 			id = d.ID
 		}
-		o := ModelOpt{ID: id, Label: d.Display, Note: d.Desc, Efforts: []string{}}
+		if id == "" {
+			continue
+		}
+		o := ModelOpt{ID: id, Label: d.Display, Note: d.Desc}
 		for _, e := range d.Efforts {
 			o.Efforts = append(o.Efforts, e.Effort)
 		}
 		list = append(list, o)
 	}
 	return list
-}
-
-var agyModelRe = regexp.MustCompile(`^(\S+)\t(.+)$`)
-
-func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
-	bin := findBin("agy", s.home)
-	if bin == "" {
-		return
-	}
-	out, err := exec.CommandContext(ctx, bin, "models").Output()
-	if err != nil {
-		return
-	}
-	for _, l := range strings.Split(string(out), "\n") {
-		if m := agyModelRe.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
-			info.Models = append(info.Models, ModelOpt{ID: m[1], Label: m[2]})
-		}
-	}
 }
 
 // findBin locates an agent's program: PATH, the usual install places, then
@@ -339,6 +399,17 @@ func findBin(name, home string) string {
 	if v, ok := binCache.Load(name); ok {
 		return v.(string)
 	}
+	found, err := lookupBin(context.Background(), name, home)
+	if err != nil {
+		return ""
+	}
+	if found != "" {
+		binCache.Store(name, found)
+	}
+	return found
+}
+
+func lookupBin(ctx context.Context, name, home string) (string, error) {
 	found := ""
 	if p, err := exec.LookPath(name); err == nil {
 		found = p
@@ -354,21 +425,7 @@ func findBin(name, home string) string {
 		}
 	}
 	if found == "" {
-		sh := os.Getenv("SHELL")
-		if sh == "" {
-			sh = "/bin/bash"
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		out, _ := exec.CommandContext(ctx, sh, "-lic", "command -v "+name).Output()
-		cancel()
-		for _, l := range strings.Split(string(out), "\n") {
-			if l = strings.TrimSpace(l); filepath.IsAbs(l) && isFile(l) {
-				found = l
-			}
-		}
+		return binInShell(ctx, home, name)
 	}
-	if found != "" {
-		binCache.Store(name, found)
-	}
-	return found
+	return found, nil
 }

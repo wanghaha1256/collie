@@ -2,6 +2,11 @@ package collie
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,9 +15,11 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/TaoSama/collie/web"
 )
 
-func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
+func TestReadFileAsHTMLLimitsAndNodeForwarding(t *testing.T) {
 	hubHome := t.TempDir()
 	nodeHome := t.TempDir()
 
@@ -38,7 +45,7 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(hubHome, "large2m.html"), twoMiB, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 6 MiB HTML (> fileHTMLMax 5 MiB) is capped at fileHTMLMax (5 MiB).
+	// 6 MiB HTML (> fileHTMLMax 5 MiB) must be rejected in preview mode.
 	sixMiB := bytes.Repeat([]byte("b"), 6<<20)
 	if err := os.WriteFile(filepath.Join(hubHome, "huge6m.html"), sixMiB, 0o600); err != nil {
 		t.Fatal(err)
@@ -50,11 +57,32 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := os.WriteFile(filepath.Join(nodeHome, "large.md"), twoMiB[:fileTextMax], 0o600); err != nil {
+		t.Fatal(err)
+	}
 	nodeSrv := &Server{home: nodeHome, node: true, web: fstest.MapFS{}}
-	nodeHTTP := httptest.NewServer(nodeSrv.NodeRoutes())
+	nodeRoutes := nodeSrv.NodeRoutes()
+	nodeHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fileDirectoryPath && r.URL.Query().Get("path") == "~/legacy" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("path") == "~/old-node.html" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+			w.Header().Set("X-File-Kind", "html")
+			_, err := w.Write([]byte(nodeHTML))
+			if err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		nodeRoutes.ServeHTTP(w, r)
+	}))
 	defer nodeHTTP.Close()
 	nodeURL, _ := url.Parse(nodeHTTP.URL)
 
+	t.Setenv("COLLIE_NO_AUTO_HERDR", "1")
 	herdr := newHerdr(filepath.Join(hubHome, "missing.sock"), "hub", hubHome)
 	herdr.attach(&Machine{
 		ID:     "mac",
@@ -76,12 +104,12 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 		herdr: herdr,
 		token: "secret-tok",
 		home:  hubHome,
-		web:   fstest.MapFS{"index.html": {Data: []byte("ok")}, "app.js": {Data: []byte("")}, "app.css": {Data: []byte("")}},
+		web:   web.FS,
 	}
 	handler := hubSrv.Routes()
 
-	get := func(target string, extraHeaders map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, target, nil)
+	request := func(method, target string, extraHeaders map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
 		if _, hasAuth := extraHeaders["Authorization"]; !hasAuth {
 			req.AddCookie(&http.Cookie{Name: cookieName, Value: "secret-tok"})
 		}
@@ -93,6 +121,10 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		return rec
+	}
+
+	get := func(target string, headers map[string]string) *httptest.ResponseRecorder {
+		return request(http.MethodGet, target, headers)
 	}
 
 	// 1. Default mode (no as=html) stays an opaque attachment download.
@@ -110,27 +142,33 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 		t.Fatalf("default CSP = %q, want sandbox", csp)
 	}
 
-	// 2. ?as=html renders inline with strict CSP sandbox and no Content-Disposition.
+	assertVersion := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		want := fmt.Sprintf("%x", sha256.Sum256(rec.Body.Bytes()))[:7]
+		if got := rec.Header().Get("X-File-Version"); got != want {
+			t.Fatalf("X-File-Version = %q, want %q", got, want)
+		}
+	}
+	assertVersion(rec)
+
+	assertAttachment := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		for name, want := range map[string]string{
+			"Content-Type": "application/octet-stream", "Content-Disposition": "attachment",
+			"Content-Security-Policy": "sandbox", "Cache-Control": "no-store", "X-File-Kind": "html",
+		} {
+			if got := rec.Header().Get(name); got != want {
+				t.Fatalf("%s = %q, want %q", name, got, want)
+			}
+		}
+	}
 	for _, p := range []string{"~/report.html", "~/legacy.HTM"} {
 		rec = get("/api/file?path="+url.QueryEscape(p)+"&as=html", nil)
 		if rec.Code != 200 {
 			t.Fatalf("as=html %s status = %d: %s", p, rec.Code, rec.Body.String())
 		}
-		if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
-			t.Fatalf("%s Content-Type = %q, want text/html; charset=utf-8", p, ct)
-		}
-		if cd := rec.Header().Get("Content-Disposition"); cd != "" {
-			t.Fatalf("%s unexpected Content-Disposition = %q", p, cd)
-		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-			t.Fatalf("%s Cache-Control = %q, want no-store", p, cc)
-		}
-		if csp := rec.Header().Get("Content-Security-Policy"); csp != htmlSandboxCSP {
-			t.Fatalf("%s CSP = %q, want %q", p, csp, htmlSandboxCSP)
-		}
-		if strings.Contains(rec.Header().Get("Content-Security-Policy"), "allow-same-origin") {
-			t.Fatal("CSP sandbox must NEVER include allow-same-origin")
-		}
+		assertAttachment(rec)
+		assertVersion(rec)
 	}
 
 	// 3. Non-HTML suffixes and binary disguised as .html are rejected on ?as=html.
@@ -144,40 +182,133 @@ func TestReadFileAsHTMLSandboxLimitsAndNodeForwarding(t *testing.T) {
 		}
 	}
 
-	// 4. Size limits: 2 MiB reads in full (not cut at 1 MiB); 6 MiB caps at 5 MiB.
+	// Reports must be read whole, within the preview limit.
 	rec = get("/api/file?path=~/large2m.html&as=html", nil)
 	if rec.Code != 200 || rec.Body.Len() != 2<<20 {
 		t.Fatalf("2 MiB as=html status=%d len=%d, want 200 len=%d", rec.Code, rec.Body.Len(), 2<<20)
 	}
 	rec = get("/api/file?path=~/huge6m.html&as=html", nil)
-	if rec.Code != 200 || rec.Body.Len() != fileHTMLMax {
-		t.Fatalf("6 MiB as=html status=%d len=%d, want 200 len=%d", rec.Code, rec.Body.Len(), fileHTMLMax)
-	}
-	if rec.Header().Get("X-File-Size") != "6291456" {
-		t.Fatalf("X-File-Size = %q, want 6291456", rec.Header().Get("X-File-Size"))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized report status = %d, want 413", rec.Code)
 	}
 
-	// 5. Cross-machine: explicit machine=mac AND implicit hub-404 fallback to online node.
-	for _, q := range []string{
-		"/api/file?path=~/mac-only.html&machine=mac&as=html",
-		"/api/file?path=~/mac-only.html&as=html",
+	for _, tc := range []struct {
+		target string
+		size   int
+	}{
+		{"/api/file?path=~/large2m.html&as=html", len(twoMiB)},
+		{"/api/file?path=~/large.md&machine=mac", fileTextMax},
 	} {
-		rec = get(q, nil)
-		if rec.Code != 200 {
-			t.Fatalf("remote %s status = %d: %s", q, rec.Code, rec.Body.String())
+		headers := map[string]string{"Accept-Encoding": "gzip"}
+		zipped := get(tc.target, headers)
+		h := zipped.Header()
+		if zipped.Code != http.StatusOK || h.Get("Content-Encoding") != "gzip" ||
+			h.Get("Content-Type") != "application/octet-stream" || h.Get("Content-Disposition") != "attachment" ||
+			h.Get("Content-Security-Policy") != "sandbox" || h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("compressed preview %s: status=%d headers=%v", tc.target, zipped.Code, h)
 		}
-		if rec.Body.String() != nodeHTML {
-			t.Fatalf("remote %s body = %q, want %q", q, rec.Body.String(), nodeHTML)
+		z, err := gzip.NewReader(zipped.Body)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
-			t.Fatalf("remote %s Content-Type = %q", q, ct)
+		contents, err := io.ReadAll(z)
+		if err != nil || !bytes.Equal(contents, twoMiB[:tc.size]) {
+			t.Fatalf("compressed preview bytes=%d err=%v", len(contents), err)
 		}
-		if csp := rec.Header().Get("Content-Security-Policy"); csp != htmlSandboxCSP {
-			t.Fatalf("remote %s CSP = %q, want %q", q, csp, htmlSandboxCSP)
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
 		}
-		if cd := rec.Header().Get("Content-Disposition"); cd != "" {
-			t.Fatalf("remote %s unexpected Content-Disposition = %q", q, cd)
+		timing := strings.Join(h.Values("Server-Timing"), ",")
+		if !strings.Contains(timing, "file_read;dur=") || strings.Contains(timing, "file_relay;dur=") != strings.Contains(tc.target, "machine=mac") {
+			t.Fatalf("compressed preview %s timings = %q", tc.target, timing)
 		}
+	}
+	for _, target := range []string{"/api/file?path=~/notes.txt", "/api/file?path=~/large.md&machine=mac&download=1"} {
+		rec = get(target, map[string]string{"Accept-Encoding": "gzip"})
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("unexpected gzip for %s: status=%d encoding=%q", target, rec.Code, rec.Header().Get("Content-Encoding"))
+		}
+	}
+
+	remote := "/api/file?path=~/mac-only.html&as=html&machine=mac"
+	rec = get(remote, nil)
+	if rec.Code != 200 || rec.Body.String() != nodeHTML {
+		t.Fatalf("explicit remote HTML: %d %q", rec.Code, rec.Body.String())
+	}
+	assertAttachment(rec)
+	assertVersion(rec)
+	for _, url := range []string{"/api/file?path=~/notes.txt", "/api/file?path=~/large2m.html&as=html", remote} {
+		preview := get(url, nil)
+		head := request(http.MethodHead, url, nil)
+		if head.Code != http.StatusOK || head.Body.Len() != 0 ||
+			head.Header().Get("X-File-Version") == "" || head.Header().Get("X-File-Version") != preview.Header().Get("X-File-Version") {
+			t.Fatalf("HEAD %s: status=%d bytes=%d version=%q", url, head.Code, head.Body.Len(), head.Header().Get("X-File-Version"))
+		}
+	}
+	rec = get("/api/file?path=~/old-node.html&as=html&machine=mac", nil)
+	if rec.Code != 200 || rec.Body.String() != nodeHTML {
+		t.Fatalf("legacy node HTML: %d %q", rec.Code, rec.Body.String())
+	}
+	assertAttachment(rec)
+	for _, suffix := range []string{"as=html", "as=html&machine=", "download=1&machine="} {
+		rec = get("/api/file?path=~/mac-only.html&"+suffix, nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("local-only %s unexpectedly found a remote file: %d", suffix, rec.Code)
+		}
+	}
+	rec = get(remote, map[string]string{"Sec-Fetch-Dest": "document"})
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/#/file?machine=mac&path=~%2Fmac-only.html" {
+		t.Fatalf("legacy HTML link = %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	offline := "/api/file?path=~/offline.html&as=html&machine=offline"
+	rec = get(offline, map[string]string{"Sec-Fetch-Dest": "document"})
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/#/file?machine=offline&path=~%2Foffline.html" {
+		t.Fatalf("offline HTML link = %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	t.Run("directory forwarding", func(t *testing.T) {
+		base := fileDirectoryPath + "?machine=mac&path="
+		page := get(base+"~", nil)
+		var listed struct{ Items []directoryItem }
+		if page.Code != http.StatusOK || json.Unmarshal(page.Body.Bytes(), &listed) != nil ||
+			len(listed.Items) != 2 || listed.Items[1].Name != "mac-only.html" {
+			t.Fatalf("remote directory: %d %s", page.Code, page.Body)
+		}
+		missing := get(base+"~/missing", nil)
+		if missing.Code != http.StatusNotFound || !strings.Contains(missing.Body.String(), `"code":"missing"`) {
+			t.Fatalf("remote missing directory: %d %s", missing.Code, missing.Body)
+		}
+		legacy := get(base+"~/legacy", nil)
+		if legacy.Code != http.StatusNotFound || !strings.HasPrefix(legacy.Header().Get("Content-Type"), "text/plain") {
+			t.Fatalf("legacy remote route: %d %s", legacy.Code, legacy.Body)
+		}
+		offline := get(fileDirectoryPath+"?machine=offline&path=~", nil)
+		if offline.Code != http.StatusServiceUnavailable {
+			t.Fatalf("offline node: %d %s", offline.Code, offline.Body)
+		}
+	})
+
+	rec = get("/html-viewer.html", nil)
+	if rec.Code != 200 || rec.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("viewer status = %d headers = %v", rec.Code, rec.Header())
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	for _, directive := range []string{"frame-ancestors 'self'", "frame-src 'none'", "connect-src 'none'"} {
+		if !strings.Contains(csp, directive) {
+			t.Errorf("viewer CSP %q is missing %q", csp, directive)
+		}
+	}
+	metaCSP := strings.TrimSuffix(csp, "; frame-ancestors 'self'")
+	if !strings.Contains(rec.Body.String(), `http-equiv="Content-Security-Policy" content="`+metaCSP+`"`) {
+		t.Error("static viewer meta CSP must match the HTTP policy for the report")
+	}
+	if !strings.Contains(rec.Body.String(), `sandbox="allow-scripts"`) || strings.Contains(rec.Body.String(), "allow-same-origin") {
+		t.Error("viewer must allow report scripts only in an opaque frame")
+	}
+
+	if got := get("/", nil).Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("main page X-Frame-Options = %q", got)
 	}
 
 	// 6. Sandboxed opaque origin ("Origin: null") gets neither auth nor CORS grant on /api/*.
@@ -232,6 +363,7 @@ func TestReadFileDownloadFullUntruncatedAndCrossMachine(t *testing.T) {
 	defer nodeHTTP.Close()
 	nodeURL, _ := url.Parse(nodeHTTP.URL)
 
+	t.Setenv("COLLIE_NO_AUTO_HERDR", "1")
 	herdr := newHerdr(filepath.Join(hubHome, "missing.sock"), "hub", hubHome)
 	herdr.attach(&Machine{
 		ID:     "mac",

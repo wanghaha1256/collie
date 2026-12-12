@@ -1,26 +1,26 @@
 #!/bin/sh
-# Collie installer — https://lihuanyu0w0.github.io/collie
+# Duomu (collie CLI) installer — https://collie.taoai.site
 #
 #   安装 collie 命令：
-#     curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh
+#     curl -fsSL https://collie.taoai.site/install.sh | sh
 #
 #   把这台电脑加入 hub，并作为后台服务常驻（macOS: launchd，Linux: systemd --user）：
-#     curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub http://<hub>:7788 --code <配对码>
+#     curl -fsSL https://collie.taoai.site/install.sh | sh -s -- node --hub http://<hub>:7788 --code <配对码>
 #
 #   让这台电脑做 hub，并作为后台服务常驻：
-#     curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub [--url http://<本机内网 IP>:7788]
+#     curl -fsSL https://collie.taoai.site/install.sh | sh -s -- hub [--url http://<本机内网 IP>:7788]
 #
 #   从源码安装（需要 Go 1.25+）：在仓库里运行这个脚本，会用本地源码编译，不下载：
-#     git clone https://github.com/lihuanyu0w0/collie.git ~/collie && cd ~/collie
+#     git clone https://github.com/TaoSama/duomu.git ~/duomu && cd ~/duomu
 #     sh docs/install.sh [hub | node …]
 #
 # 环境变量：COLLIE_BIN_DIR（默认 ~/.local/bin）、COLLIE_BINARY（直接安装这个现成的文件）、
-# COLLIE_VERSION（下载时的版本，默认 latest）、COLLIE_NO_HERDR（设为 1 跳过自动装 herdr 和集成）、
+# COLLIE_VERSION（下载时的版本，默认 latest）、COLLIE_NO_HERDR（设为 1 跳过 herdr 检查、安装、启动和集成）、
 # COLLIE_NO_INTEGRATION（设为 1 跳过自动装 herdr 的 agent 集成）、
 # COLLIE_NO_OPEN（设为 1 不在 macOS 桌面自动打开浏览器）。
 set -eu
 
-REPO=lihuanyu0w0/collie
+REPO=TaoSama/duomu
 VERSION=${COLLIE_VERSION:-latest}
 BIN_DIR=${COLLIE_BIN_DIR:-$HOME/.local/bin}
 BIN=$BIN_DIR/collie
@@ -62,7 +62,7 @@ sha256() {
 checkout() {
   case "$0" in *install.sh) ;; *) return 1 ;; esac
   d=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd) || return 1
-  grep -q '^module github.com/lihuanyu0w0/collie$' "$d/go.mod" 2>/dev/null || return 1
+  grep -q '^module github.com/TaoSama/collie$' "$d/go.mod" 2>/dev/null || return 1
   printf '%s\n' "$d"
 }
 
@@ -111,7 +111,13 @@ xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/
 # after every login (macOS) or boot (Linux, with linger).
 service() {
   name=$1; shift
-  path="$BIN_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  path=$PATH
+  for dir in "$BIN_DIR" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin; do
+    case ":$path:" in
+      *":$dir:"*) ;;
+      *) path=${path:+$path:}$dir ;;
+    esac
+  done
   if [ "$os" = darwin ]; then
     label=com.collie.$name
     plist=$HOME/Library/LaunchAgents/$label.plist
@@ -151,6 +157,7 @@ $args
     file=$unitdir/collie-$name.service
     quoted=""
     for a in "$@"; do quoted="$quoted \"$a\""; done
+    unit_path=$(printf '%s' "$path" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g')
     unit="[Unit]
 Description=Collie $name
 After=network-online.target
@@ -158,7 +165,8 @@ After=network-online.target
 [Service]
 ExecStart=\"$BIN\"$quoted
 WorkingDirectory=%h
-Environment=PATH=$path
+Environment=\"PATH=$unit_path\"
+KillMode=process
 Restart=always
 RestartSec=5
 
@@ -183,6 +191,8 @@ WantedBy=default.target"
     fi
     mkdir -p "$unitdir"
     printf '%s\n' "$unit" > "$file"
+    # Apply KillMode before stopping a service installed by an older version.
+    systemctl --user daemon-reload
     # The README's earlier one-off unit (systemd-run) has the same name.
     systemctl --user stop "collie-$name" 2>/dev/null || true
     systemctl --user reset-failed "collie-$name" 2>/dev/null || true
@@ -203,11 +213,12 @@ warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
 # check_herdr: Collie drives agents through herdr. Install herdr, start its
 # server, and install missing agent integrations unless opted out.
 check_herdr() {
+  [ -z "${COLLIE_NO_HERDR:-}" ] || return 0
   hb=$(command -v herdr 2>/dev/null || true)
   [ -z "$hb" ] && [ -x "$HOME/.local/bin/herdr" ] && hb=$HOME/.local/bin/herdr
   # Collie talks to herdr (the CLI at herdr.dev/install.sh), not to the Herdr
   # app or herdr-core that releases.herdr.dev/app/install.sh puts in.
-  if [ -z "$hb" ] && [ -z "${COLLIE_NO_HERDR:-}" ]; then
+  if [ -z "$hb" ]; then
     step "安装 herdr（Collie 通过它看到和管理 agent；不想装就设 COLLIE_NO_HERDR=1）"
     if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="$HOME/.local/bin" sh >/dev/null; then
       hb=$HOME/.local/bin/herdr
@@ -242,7 +253,7 @@ check_herdr() {
     esac
   done
   if [ -n "$missing" ]; then
-    if [ -z "${COLLIE_NO_HERDR:-}" ] && [ -z "${COLLIE_NO_INTEGRATION:-}" ]; then
+    if [ -z "${COLLIE_NO_INTEGRATION:-}" ]; then
       list=${missing# }
       step "安装 herdr 的 agent 集成：${list}（不想自动改 agent 配置可设 COLLIE_NO_INTEGRATION=1）"
       failed=""

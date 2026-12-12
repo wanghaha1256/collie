@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+
+const webRoot = new URL("../../web/", import.meta.url);
+const source = readFileSync(new URL("app-external-session-actions.js", webRoot), "utf8");
+
+// Load the real i18n runtime plus the sessions dictionary so quoteSourcePane*
+// keys resolve exactly as they do in the browser (the module uses CollieI18n.t
+// before falling back to inline text).
+function installRealI18n(context, lang = "zh-CN") {
+  const sandbox = {
+    window: null,
+    globalThis: null,
+    document: {
+      documentElement: { lang, dataset: {} },
+      body: {},
+      title: "Collie",
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener() {},
+    },
+    navigator: { language: lang, languages: [lang] },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    addEventListener() {},
+    Intl, console, Date, Map, Set, Array, Object, String, Number, Boolean, JSON, Math, RegExp, setTimeout,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  Object.assign(context, sandbox);
+  for (const file of ["i18n.js", "i18n-sessions.js"]) {
+    vm.runInContext(readFileSync(new URL(file, webRoot), "utf8"), context, { filename: file });
+  }
+}
+
+function fixture({ realI18n = false, lang = "zh-CN" } = {}) {
+  const listeners = new Map(), toasts = [], timers = new Map();
+  let reply = null, timerID = 0;
+  const item = { id: "x1", kind: "codex", title: "Redis 排查", session: "s1", machine: "devbox", status: "working", live: true, source_updated: "2026-12-10T10:00:02Z" };
+  const pane = { pane_id: "p1", kind: "codex", name: "auto-1", topic: "订单履约重构", cwd: "/srv/shop-api" };
+  const location = { hash: "#/x/x1" };
+  const shared = {
+    ext: [item], extCur: "x1", view: "ext", current: "p1",
+    KIND_LABEL: { codex: "codex" },
+    find: (id) => (id === "p1" ? pane : null),
+    title: (v) => v?.topic || v?.name || "",
+    $: () => shared._thread || null,
+    extName: (row) => row.title,
+    markKey: (machine, kind, session) => `${machine}|${kind}|${session}`,
+    plainLine: (value) => String(value || "").replace(/\n/g, " ").trim(),
+    esc: (value) => String(value).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+    ico: (name) => `<i>${name}</i>`,
+    nonMainShare: { shareActHTML: (msg) => `<button type="button" class="share-card-btn" data-share-card="nm:7">${msg.text}</button>` },
+    toast: (msg, kind, options) => toasts.push({ msg, kind, options }),
+    setReply: (value) => { reply = value; },
+    replayClass: (el, name) => el.classList.add(name),
+    route() {
+      if (location.hash === "#/collie") { shared.view = "collie"; shared.extCur = null; return; }
+      if (location.hash === "#/x/x1") { shared.view = "ext"; shared.extCur = "x1"; }
+    },
+  };
+  const context = vm.createContext({
+    document: { addEventListener: (type, fn) => listeners.set(type, fn) },
+    window: { addEventListener: (type, fn) => listeners.set(type, fn) },
+    location, matchMedia: () => ({ matches: true }),
+    setTimeout: (fn, ms) => { timers.set(++timerID, { fn, ms }); return timerID; },
+    clearTimeout: (id) => timers.delete(id),
+    collieApp: { register(fn) {
+      const module = fn(shared);
+      Object.defineProperties(shared, Object.getOwnPropertyDescriptors(module.next().value));
+      module.next();
+    } },
+  });
+  if (realI18n) installRealI18n(context, lang);
+  vm.runInContext(source, context);
+  return {
+    shared, item, pane, location, toasts, listeners,
+    reply: () => reply,
+    runTimers: () => { for (const { fn } of timers.values()) fn(); timers.clear(); },
+  };
+}
+
+function classList() {
+  const values = new Set();
+  return { add: (name) => values.add(name), remove: (name) => values.delete(name), contains: (name) => values.has(name) };
+}
+
+test("external rows no longer render the legacy copy-quote pill", () => {
+  const f = fixture();
+  const html = f.shared.extMessageRow({ kind: "user", text: "正文" }, 3, "msg user", "正文");
+  assert.match(html, /ext-msg-wrap is-user/);
+  assert.match(html, /data-x-msg="3"/);
+  assert.doesNotMatch(html, /msg-acts|data-x-copy-quote|复制引用/);
+});
+
+test("assistant rows keep only the share action in one row", () => {
+  const f = fixture();
+  const html = f.shared.extMessageRow({ kind: "assistant", text: "正文" }, 3, "msg assistant", "正文", "nm:7");
+  assert.equal((html.match(/<div class="msg-acts">/g) || []).length, 1);
+  assert.match(html, /data-share-card="nm:7"/);
+  assert.doesNotMatch(html, /data-x-copy-quote|msg-act-pill/);
+});
+
+test("rows without a share id render no action row", () => {
+  const f = fixture();
+  const html = f.shared.extMessageRow({ kind: "assistant", text: " \n" }, 4, "msg assistant", "");
+  assert.match(html, /ext-msg-wrap/);
+  assert.doesNotMatch(html, /msg-acts|data-x-copy-quote/);
+});
+
+test("a pane selection is carried to the Collie composer under its session name", () => {
+  const f = fixture();
+  f.shared.view = "pane";
+  f.shared.quoteSelectionToCollie("连接池片段");
+  assert.equal(f.location.hash, "#/collie");
+  assert.equal(f.reply().who, "终端会话 · 订单履约重构");
+  assert.equal(f.reply().text, "连接池片段");
+});
+
+test("a pane without a resolvable title falls back to the generic terminal label", () => {
+  const f = fixture();
+  f.shared.view = "pane";
+  f.shared.find = () => null;
+  f.shared.quoteSelectionToCollie("片段");
+  assert.equal(f.reply().who, "终端会话");
+  assert.doesNotMatch(f.reply().who, /undefined|null/);
+});
+
+test("the empty-name fallback uses the generic i18n template with no dangling separator", () => {
+  // Runs through the real CollieI18n.t path: the named template would render
+  // "终端会话 · " with a trailing separator, so the code must pick the
+  // generic key instead.
+  const f = fixture({ realI18n: true });
+  assert.equal(typeof f.shared.quoteSelectionToCollie, "function");
+  f.shared.view = "pane";
+  f.shared.find = () => null;
+  f.shared.quoteSelectionToCollie("片段");
+  assert.equal(f.reply().who, "终端会话");
+  assert.doesNotMatch(f.reply().who, /·\s*$/);
+});
+
+test("a named pane uses the real i18n named template under Chinese locale", () => {
+  const f = fixture({ realI18n: true });
+  f.shared.view = "pane";
+  f.shared.quoteSelectionToCollie("片段");
+  assert.equal(f.reply().who, "终端会话 · 订单履约重构");
+});
+
+test("the pane fallback and named template resolve in English without separators", () => {
+  const empty = fixture({ realI18n: true, lang: "en-US" });
+  empty.shared.view = "pane";
+  empty.shared.find = () => null;
+  empty.shared.quoteSelectionToCollie("snippet");
+  assert.equal(empty.reply().who, "Terminal session");
+  assert.doesNotMatch(empty.reply().who, /·|:\s*$/);
+
+  const named = fixture({ realI18n: true, lang: "en-US" });
+  named.shared.view = "pane";
+  named.shared.quoteSelectionToCollie("snippet");
+  assert.equal(named.reply().who, "Terminal session · 订单履约重构");
+});
+
+test("completion detection requires a live working or waiting to idle transition and survives id changes", () => {
+  const f = fixture();
+  const working = { ...f.item, id: "codex-42", status: "working" };
+  const idle = { ...f.item, id: "cc-s1", status: "idle" };
+  assert.deepEqual(f.shared.completedExternalSessions([working], [idle]), [idle]);
+  assert.deepEqual(f.shared.completedExternalSessions([{ ...working, status: "waiting" }], [idle]), [idle]);
+  assert.deepEqual(f.shared.completedExternalSessions([working], [{ ...idle, live: false }]), [{ ...idle, live: false }], "Codex desktop rests with live=false");
+  for (const next of [{ ...idle, status: "blocked" }, { ...idle, status: "waiting" }]) {
+    assert.deepEqual(f.shared.completedExternalSessions([working], [next]), []);
+  }
+  f.shared.notifyExternalCompletions([], [working]);
+  assert.equal(f.toasts.length, 0, "the first snapshot is only a baseline");
+  f.shared.notifyExternalCompletions([working], [working]);
+  assert.equal(f.toasts.length, 0, "an open long turn does not emit a completion");
+  f.shared.notifyExternalCompletions([working], [idle]);
+  assert.equal(f.toasts.length, 1);
+  assert.equal(f.toasts[0].options.action.label, "查看结果 →");
+  f.shared.notifyExternalCompletions([idle], [idle]);
+  assert.equal(f.toasts.length, 1, "repeated polling does not duplicate the toast");
+});
+
+test("a result timeout for a missing session reports the problem with a usable name", () => {
+  const waiting = fixture();
+  waiting.shared.showExternalResult("x1");
+  waiting.shared.ext = [];
+  waiting.runTimers();
+  assert.match(waiting.toasts.at(-1).msg, /外部会话「x1」/);
+  assert.doesNotMatch(waiting.toasts.at(-1).msg, /「」/);
+});
+
+function revealTarget() {
+  const wrap = { classList: classList() };
+  const target = {
+    classList: classList(), scrolls: [], dataset: { xMsg: "0" },
+    closest: (selector) => selector === ".ext-msg-wrap" ? wrap : null,
+    scrollIntoView(options) { this.scrolls.push(options); },
+  };
+  return { wrap, target };
+}
+
+test("result jump waits for a live render, centers the conclusion and clears transient state", () => {
+  const f = fixture();
+  f.shared.view = "collie"; f.shared.extCur = null; f.location.hash = "#/collie";
+  f.shared.showExternalResult("x1");
+  assert.equal(f.location.hash, "#/x/x1");
+  const { wrap, target } = revealTarget();
+  const el = {
+    _renderedMsgs: [{ kind: "assistant", text: "结论", turn_ms: 1 }],
+    _sourceUpdated: "2026-12-10T10:00:01Z",
+    querySelectorAll: () => [target], _restore: { top: 20 },
+  };
+  assert.equal(f.shared.revealExternalResultInThread("x1", el), false, "an older source version cannot consume the jump");
+  assert.equal(target.scrolls.length, 0);
+  el._sourceUpdated = f.item.source_updated;
+  f.shared._thread = el;
+  assert.equal(f.shared.revealExternalResultInThread("x1", el), true);
+  assert.equal(el._restore, null);
+  assert.equal(target.scrolls.length, 1);
+  assert.equal(target.scrolls[0].behavior, "auto");
+  assert.equal(target.scrolls[0].block, "center");
+  assert.equal(target.classList.contains("flash"), true);
+  assert.equal(wrap.classList.contains("acts-show"), true);
+  const replacement = revealTarget();
+  el.querySelectorAll = () => [replacement.target];
+  assert.equal(f.shared.revealExternalResultInThread("x1", el), true, "a live re-render reapplies the active reveal");
+  assert.equal(replacement.target.classList.contains("flash"), true);
+  f.runTimers();
+  assert.equal(replacement.target.classList.contains("flash"), false);
+  assert.equal(replacement.wrap.classList.contains("acts-show"), false);
+});
+
+test("same-route jump reveals immediately and an empty conclusion reports the problem", () => {
+  const f = fixture();
+  const { target } = revealTarget();
+  const el = { _renderedMsgs: [{ kind: "assistant", text: "结论", turn_ms: 1 }], _sourceUpdated: f.item.source_updated, querySelectorAll: () => [target] };
+  f.shared.$ = () => el;
+  f.shared.showExternalResult("x1");
+  assert.equal(target.scrolls.length, 1);
+  el.querySelectorAll = () => [];
+  f.shared.showExternalResult("x1");
+  assert.equal(f.toasts.at(-1).kind, "attn");
+  assert.match(f.toasts.at(-1).msg, /没有找到结论消息/);
+});
+
+test("a pending result reports instead of waiting forever when no compatible conclusion arrives", () => {
+  const f = fixture();
+  const { target } = revealTarget();
+  const el = { _renderedMsgs: [{ kind: "assistant", text: "旧消息" }], _sourceUpdated: "2026-12-10T10:00:01Z", querySelectorAll: () => [target] };
+  f.shared.$ = () => el;
+  f.shared.showExternalResult("x1");
+  assert.equal(target.scrolls.length, 0);
+  f.runTimers();
+  assert.equal(f.toasts.at(-1).kind, "attn");
+  assert.match(f.toasts.at(-1).msg, /没有找到结论消息/);
+});
+
+test("leaving the target route cancels a pending result reveal", () => {
+  const f = fixture();
+  f.shared.view = "collie"; f.shared.extCur = null; f.location.hash = "#/collie";
+  f.shared.showExternalResult("x1");
+  f.location.hash = "#/collie";
+  f.listeners.get("hashchange")();
+  const { target } = revealTarget();
+  assert.equal(f.shared.revealExternalResultInThread("x1", { _renderedMsgs: [], querySelectorAll: () => [target] }), false);
+  assert.equal(target.scrolls.length, 0);
+  f.runTimers();
+  assert.equal(f.toasts.length, 0, "leaving the route also cancels the timeout");
+});
