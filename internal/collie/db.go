@@ -737,7 +737,7 @@ func saveStateWithKVAndSearchCache(db *sql.DB, st *State, deletedTimers []string
 	}
 
 	err = writeStateSeq(tx, st.Seq)
-	put(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(st.Settings))
+	put(saveHubSettingsSQL, js(st.Settings))
 	put(`INSERT INTO kv(k,v) VALUES('retired_routers',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(st.retiredRouters))
 	put(`INSERT INTO kv(k,v) VALUES('policies',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(st.Policies))
 	dismissed := make([]string, 0, len(st.Dismissed))

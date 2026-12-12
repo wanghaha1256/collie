@@ -56,6 +56,12 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) addresses(r *http.Request) []string {
+	if s.mobileRelay != nil {
+		// A reverse proxy can replace Host and strip a tenant prefix.
+		// Keep operator-specified public addresses first, then the relay.
+		extra := append([]string(nil), s.publicURLs...)
+		return lanAddresses(s.port, append(extra, s.mobileRelay.publicBase()))
+	}
 	list := lanAddresses(s.port, s.publicURLs)
 	// The address this browser already uses works for it; keep it visible.
 	if r != nil && r.Host != "" {
@@ -216,7 +222,7 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		"devices":               out,
 		"hub":                   hubInfo,
 		"addresses":             s.addresses(r),
-		"pairing_https_address": s.pairingHTTPSAddress(),
+		"pairing_https_address": s.phonePairingAddress(),
 		"latest":                latestVersion(true),
 	})
 }

@@ -43,7 +43,7 @@ func (changes *autoPickChanges) writeTx(tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(data)); err != nil {
+		if _, err := tx.Exec(saveHubSettingsSQL, string(data)); err != nil {
 			return err
 		}
 	}

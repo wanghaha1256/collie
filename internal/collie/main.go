@@ -102,13 +102,14 @@ func serve() {
 	host = strings.TrimSuffix(host, ".local")
 	srv := &Server{herdr: newHerdr(*sock, host, home), token: *token, home: home, web: web.FS}
 	defer srv.previews.close()
-	secret := os.Getenv("COLLIE_RELAY_SECRET")
-	relay, relayErr := parseMobileRelay(*relayURL, secret)
-	if relayErr != nil {
-		log.Fatal(relayErr)
-	}
-	srv.mobileRelay = relay
+	secret, hasSecret := os.LookupEnv("COLLIE_RELAY_SECRET")
 	os.Unsetenv("COLLIE_RELAY_SECRET")
+	_, hasURL := os.LookupEnv("COLLIE_RELAY_URL")
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "relay-url" {
+			hasURL = true
+		}
+	})
 	srv.herdr.logged = srv.promptLogged
 	if *publicURL != "" {
 		srv.publicURLs = strings.Split(*publicURL, ",")
@@ -117,6 +118,11 @@ func serve() {
 	if err != nil {
 		log.Fatalf("open %s: %v", dir, err)
 	}
+	relay, secret, relayErr := resolveMobileRelay(sup.db, dir, relayOverride{explicit: hasURL || hasSecret, url: *relayURL, secret: secret}, openRelaySecrets)
+	if relayErr != nil {
+		log.Fatal(relayErr)
+	}
+	srv.mobileRelay = relay
 	srv.setSuper(sup)
 	srv.ext = newExtHost(srv, sup, dir)
 	sup.wb.ext = srv.ext
@@ -229,6 +235,12 @@ func loadOrCreateToken(path, legacy string) string {
 func printBanner(s *Server, a *net.TCPAddr, token string) {
 	fmt.Println()
 	fmt.Println("  collie · herding your agents")
+	// Relay deployment logs must not advertise an authenticated master
+	// link, private path prefix or pairing code. Request a code via the CLI.
+	if s.mobileRelay != nil {
+		fmt.Println("  中继已配置。用 collie pair 生成一次性配对链接。")
+		return
+	}
 	fmt.Println()
 	addrs := []string{fmt.Sprintf("http://127.0.0.1:%d", a.Port)}
 	if a.IP.IsUnspecified() {

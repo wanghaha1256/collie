@@ -26,6 +26,8 @@ type mobileRelay struct {
 	connected atomic.Bool
 }
 
+func (m *mobileRelay) publicBase() string { return strings.TrimRight(m.base.String(), "/") }
+
 type relayView struct {
 	Enabled   bool   `json:"enabled"`
 	URL       string `json:"url"`
@@ -37,7 +39,7 @@ func (s *Server) relayStatus() *relayView {
 	if s.mobileRelay == nil {
 		return nil
 	}
-	return &relayView{true, s.mobileRelay.base.String(), true, s.mobileRelay.connected.Load()}
+	return &relayView{true, s.mobileRelay.publicBase(), true, s.mobileRelay.connected.Load()}
 }
 
 func parseMobileRelay(raw, secret string) (*mobileRelay, error) {
@@ -45,10 +47,17 @@ func parseMobileRelay(raw, secret string) (*mobileRelay, error) {
 		return nil, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") ||
 		(u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback())) ||
 		strings.TrimSpace(secret) == "" || strings.ContainsAny(secret, "\r\n") {
 		return nil, errors.New("set both COLLIE_RELAY_URL (HTTPS, or loopback HTTP) and COLLIE_RELAY_SECRET")
+	}
+	// Keep the escaped prefix opaque. In particular URL.JoinPath would
+	// silently fold interior slashes and dot segments.
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return nil, errors.New("invalid relay path prefix")
+		}
 	}
 	return &mobileRelay{base: u}, nil
 }
@@ -97,7 +106,7 @@ func (m *mobileRelay) serve(ctx context.Context, secret string, h http.Handler) 
 	if u.Scheme == "https" {
 		wire = tls.Client(conn, &tls.Config{ServerName: u.Hostname(), NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12})
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.JoinPath("_relay/connect").String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.publicBase()+"/_relay/connect", nil)
 	if err != nil {
 		return err
 	}
